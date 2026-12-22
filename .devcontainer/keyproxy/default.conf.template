@@ -1,0 +1,13 @@
+server {
+    listen 8080;
+	 client_max_body_size 50m;
+    location / {
+        proxy_pass https://api.anthropic.com;
+        proxy_ssl_server_name on;
+        proxy_set_header Host api.anthropic.com;
+        proxy_set_header x-api-key "${ANTHROPIC_API_KEY}";   # overwrites Pi's dummy key
+        proxy_set_header Authorization "";                   # drop anything Pi sends
+        proxy_buffering off;                                 # needed for streaming responses
+        proxy_read_timeout 600s;
+    }
+}

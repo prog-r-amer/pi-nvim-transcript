@@ -1,5 +1,5 @@
 {
-  "name": "pichat",
+  "name": "pi-nvim",
   "version": "1.0.0",
   "scripts": {
     "start": "node main.ts"

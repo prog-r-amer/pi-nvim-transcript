@@ -1,139 +1,142 @@
-// Pure rendering: (state, size) -> one full frame. No I/O, no nvim, no pi.
-import { visibleWidth } from "@earendil-works/pi-tui";
-import type { Cursor, Pane, Snapshot } from "./engine.ts";
+// Drawing: nvim's grid on top, a status line, and the prompt below. No I/O.
+import { CURSOR_MARKER, visibleWidth } from "@earendil-works/pi-tui";
 
-export type State = {
-  transcript: string[];
+type Highlight = Record<string, any>; // as in :help ui-event-hl_attr_define
+type Cell = { text: string; hl: number }; // the right half of a wide character is ""
+export type Cursor = { row: number; col: number; shape: number; visible: boolean };
+
+const SHAPES: Record<string, number> = { block: 2, horizontal: 4, vertical: 6 }; // DECSCUSR
+const blank = (width: number): Cell[] => Array.from({ length: width }, () => ({ text: " ", hl: 0 }));
+
+// Turns nvim's redraw events into rows of terminal output.
+export class NvimScreen {
+  // What to paint. Only changes on "flush", because the grid can be half-updated in between.
+  rows: string[] = [];
+  cursor: Cursor = { row: 0, col: 0, shape: 2, visible: true };
+
+  private grid: Cell[][] = [];
+  private at = { row: 0, col: 0 };
+  private busy = false;
+  private modes: Highlight[] = [];
+  private shape = 2;
+  private rgb = true;
+  private highlights = new Map<number, { gui: Highlight; cterm: Highlight }>();
+  private groups: Record<string, number> = {};
+  private defaults: { gui: Highlight; cterm: Highlight } = { gui: {}, cterm: {} };
+  private cache = new Map<number, string>(); // highlight id -> SGR
+
+  // Returns true if there is something new to paint.
+  apply(events: any[]) {
+    let flushed = false;
+    for (const [name, ...calls] of events) {
+      if (name === "flush") { this.flush(); flushed = true; }
+      else for (const args of calls) this.handlers[name]?.(...args);
+    }
+    return flushed;
+  }
+
+  style(group: string) { return this.sgr(this.groups[group] ?? 0); }
+
+  private handlers: Record<string, (...args: any[]) => void> = {
+    grid_resize: (_g, width, height) => {
+      this.grid = Array.from({ length: height }, (_, y) => {
+        const old = this.grid[y] ?? [];
+        return blank(width).map((c, x) => old[x] ?? c);
+      });
+    },
+    grid_clear: () => { this.grid = this.grid.map((r) => blank(r.length)); },
+    grid_cursor_goto: (_g, row, col) => { this.at = { row, col }; },
+    grid_line: (_g, row, col, cells) => {
+      let hl = 0; // cells without one repeat the previous
+      for (const [text, id, repeat = 1] of cells) {
+        hl = id ?? hl;
+        for (let i = 0; i < repeat; i++) this.grid[row][col++] = { text, hl };
+      }
+    },
+    grid_scroll: (_g, top, bottom, left, right, n) => {
+      const from = this.grid.map((r) => [...r]);
+      for (let y = top; y < bottom; y++) {
+        if (y + n < top || y + n >= bottom) continue; // nvim redraws these itself
+        for (let x = left; x < right; x++) this.grid[y][x] = from[y + n][x];
+      }
+    },
+    default_colors_set: (fg, bg, sp, ctermFg, ctermBg) => {
+      // The cterm ones count from 1, with 0 for unset.
+      this.defaults = {
+        gui: { foreground: fg, background: bg, special: sp },
+        cterm: { foreground: ctermFg - 1, background: ctermBg - 1 },
+      };
+      this.cache.clear();
+    },
+    hl_attr_define: (id, gui, cterm) => { this.highlights.set(id, { gui, cterm }); this.cache.delete(id); },
+    hl_group_set: (name, id) => { this.groups[name] = id; },
+    option_set: (name, value) => { if (name === "termguicolors") { this.rgb = value; this.cache.clear(); } },
+    mode_info_set: (_enabled, modes) => { this.modes = modes; },
+    mode_change: (_name, i) => { this.shape = SHAPES[this.modes[i]?.cursor_shape] ?? 2; },
+    busy_start: () => { this.busy = true; },
+    busy_stop: () => { this.busy = false; },
+  };
+
+  private flush() {
+    this.cursor = { ...this.at, shape: this.shape, visible: !this.busy };
+    this.rows = this.grid.map((row) => {
+      let out = "", last = -1;
+      for (const { text, hl } of row) {
+        if (hl !== last) { out += this.sgr(hl); last = hl; }
+        out += text;
+      }
+      return out;
+    });
+  }
+
+  private sgr(id: number) {
+    let s = this.cache.get(id);
+    if (s !== undefined) return s;
+    const kind = this.rgb ? "gui" : "cterm";
+    const h = this.highlights.get(id)?.[kind] ?? {}, d = this.defaults[kind];
+    const codes = ["0"];
+    if (h.bold) codes.push("1");
+    if (h.italic) codes.push("3");
+    if (h.underline || h.undercurl || h.underdouble || h.underdotted || h.underdashed) codes.push("4");
+    if (h.reverse) codes.push("7");
+    if (h.strikethrough) codes.push("9");
+    for (const [base, n] of [[38, h.foreground ?? d.foreground], [48, h.background ?? d.background]]) {
+      if (n == null || n < 0) continue; // the terminal's default
+      codes.push(this.rgb ? `${base};2;${(n >> 16) & 255};${(n >> 8) & 255};${n & 255}` : `${base};5;${n}`);
+    }
+    this.cache.set(id, s = `\x1b[${codes.join(";")}m`);
+    return s;
+  }
+}
+
+export type Frame = { lines: string[]; cursor: Cursor };
+export type View = {
+  screen: NvimScreen;
+  prompt: readonly string[]; // editor rows, with CURSOR_MARKER in one of them
+  focus: "prompt" | "nvim";
   running: boolean;
   notice: string;
-  nvim: Snapshot;
 };
 
-type Cell = { text: string; width: number; byte: number; col: number };
-type Row = { line: number; start: number; end: number; cells: Cell[] };
+export const nvimHeight = (promptRows: number, rows: number) => Math.max(1, rows - promptRows - 1);
 
-const segmenter = new Intl.Segmenter();
-const wrapCache = new Map<string, Omit<Row, "line">[]>();
+export function render(v: View, cols: number, rows: number): Frame {
+  const height = nvimHeight(v.prompt.length, rows);
+  // The grid lags a resize by one round trip, so it may briefly have the wrong size.
+  const lines = Array.from({ length: height }, (_, i) => v.screen.rows[i] ?? "");
 
-// Soft-wrap one buffer line, keeping byte offsets so nvim positions can be mapped to cells.
-function wrap(line: string, width: number) {
-  if (wrapCache.size > 20_000) wrapCache.clear();
-  const key = `${width}:${line}`;
-  const hit = wrapCache.get(key);
-  if (hit) return hit;
-  const rows: Omit<Row, "line">[] = [];
-  let cells: Cell[] = [], used = 0, byte = 0, start = 0, col = 0;
-  for (const { segment } of segmenter.segment(line)) {
-    // Never pass control characters through: model output must not drive the terminal.
-    const text = segment === "\t" ? "  " : /[\x00-\x1f\x7f-\x9f]/.test(segment) ? "?" : segment;
-    const w = visibleWidth(text);
-    if (used + w > width && cells.length) {
-      rows.push({ start, end: byte, cells });
-      cells = []; used = 0; start = byte;
-    }
-    cells.push({ text, width: w, byte, col });
-    col += w;
-    used += w;
-    byte += Buffer.byteLength(segment);
-  }
-  rows.push({ start, end: Infinity, cells });
-  wrapCache.set(key, rows);
-  return rows;
-}
+  const status = ` ${v.focus === "prompt" ? "PROMPT" : "NVIM"}  ${v.running ? "● working" : "○ idle"}  ${v.notice}`;
+  lines.push(v.screen.style("StatusLine") + [...status].slice(0, cols).join("").padEnd(cols));
 
-const layout = (lines: string[], width: number): Row[] =>
-  lines.flatMap((l, line) => wrap(l, width).map((r) => ({ line, ...r })));
-
-function locate(rows: Row[], c: Cursor) {
-  let row = rows.findIndex((r) => r.line === c.line && c.byte < r.end);
-  if (row < 0) row = rows.length - 1;
-  const col = (rows[row]?.cells ?? []).filter((x) => x.byte < c.byte).reduce((n, x) => n + x.width, 0);
-  return { row, col };
-}
-
-type Test = (line: number, cell: Pick<Cell, "byte" | "col" | "width">) => boolean;
-
-function selection(state: State, pane: Pane, width: number): Test {
-  const s = state.nvim, kind = s.mode[0];
-  if (s.focus !== pane || !["v", "V", "\x16"].includes(kind)) return () => false;
-  const [a, b] = [s.visual, s.cursor[pane]].sort((x, y) => x.line - y.line || x.byte - y.byte);
-  if (kind === "V") return (l) => l >= a.line && l <= b.line;
-  if (kind === "\x16") {
-    // Blocks are rectangles on screen, so compare display columns rather than bytes.
-    const lines = pane === "prompt" ? s.prompt : state.transcript;
-    const span = (c: Cursor) => {
-      const cell = wrap(lines[c.line] ?? "", width).flatMap((r) => r.cells).findLast((x) => x.byte <= c.byte);
-      return cell ? [cell.col, cell.col + cell.width - 1] : [0, 0];
-    };
-    const [p, q] = [span(a), span(b)];
-    const lo = Math.min(p[0], q[0]), hi = s.visualToEol ? Infinity : Math.max(p[1], q[1]);
-    return (l, c) => l >= a.line && l <= b.line && c.col + c.width > lo && c.col <= hi;
-  }
-  return (l, { byte: c }) =>
-    (l > a.line || (l === a.line && c >= a.byte)) && (l < b.line || (l === b.line && c <= b.byte));
-}
-
-function paint(row: Row | undefined, lines: string[], selected: Test, found: Test = () => false) {
-  if (!row) return "";
-  const line = lines[row.line] ?? "";
-  const base = line.startsWith("# ") ? "\x1b[1m" : line.startsWith("> ") ? "\x1b[2m" : "";
-  if (!row.cells.length) return selected(row.line, { byte: 0, col: 0, width: 1 }) ? "\x1b[7m \x1b[0m" : "";
-  let out = base, last = "";
-  for (const c of row.cells) {
-    const style = selected(row.line, c) ? "\x1b[7m" : found(row.line, c) ? "\x1b[30;43m" : "";
-    if (style !== last) { out += "\x1b[0m" + base + style; last = style; }
-    out += c.text;
-  }
-  return out + "\x1b[0m";
-}
-
-const MODES: Record<string, string> = {
-  n: "NORMAL", i: "INSERT", v: "VISUAL", V: "V-LINE", "\x16": "V-BLOCK", c: "COMMAND", R: "REPLACE", s: "SELECT", S: "S-LINE",
-};
-const modeName = (mode: string) => (mode.startsWith("no") ? "PENDING" : MODES[mode[0]] ?? "");
-
-const clamp = (n: number, lo: number, hi: number) => Math.max(lo, Math.min(n, hi));
-
-export function sizes(state: State, cols: number, rows: number) {
-  const wanted = layout(state.nvim.prompt, Math.max(1, cols - 2)).length;
-  const prompt = clamp(wanted, 1, Math.max(1, Math.floor(rows / 3)));
-  return { prompt, transcript: Math.max(1, rows - prompt - 1) };
-}
-
-export function render(state: State, cols: number, rows: number) {
-  const s = state.nvim;
-  const size = sizes(state, cols, rows);
-
-  const tRows = layout(state.transcript, cols);
-  const tCur = locate(tRows, s.cursor.transcript);
-  const maxScroll = Math.max(0, tRows.length - size.transcript);
-  // Follow the end while a reply streams in or you type; otherwise scroll exactly where nvim does.
-  const follow = s.tail && (state.running || s.focus === "prompt");
-  const top = tRows.findIndex((r) => r.line === s.topline);
-  const scroll = follow
-    ? maxScroll
-    : clamp(clamp(top, tCur.row - size.transcript + 1, tCur.row), 0, Math.max(0, tRows.length - 1));
-
-  const pRows = layout(s.prompt, Math.max(1, cols - 2));
-  const pCur = locate(pRows, s.cursor.prompt);
-  const pScroll = Math.max(0, pCur.row - size.prompt + 1);
-
-  const inPrompt = selection(state, "prompt", Math.max(1, cols - 2));
-  const inTranscript = selection(state, "transcript", cols);
-  const found: Test = (l, c) => s.matches.some(([line, from, to]) => l === line && c.byte >= from && c.byte < to);
-  const out: string[] = [];
-  for (let i = 0; i < size.transcript; i++) out.push(paint(tRows[scroll + i], state.transcript, inTranscript, found));
-
-  const status = s.cmdline || ` ${modeName(s.mode)}  ${s.focus === "prompt" ? "prompt" : "response"}  ${state.running ? "● working" : "○ idle"}  ${state.notice}`;
-  out.push(`\x1b[2m${[...status].slice(0, cols).join("")}\x1b[0m`);
-  for (let i = 0; i < size.prompt; i++) out.push((i ? "  " : "› ") + paint(pRows[pScroll + i], s.prompt, inPrompt));
-
-  const cursor = s.cmdline
-    ? { row: size.transcript, col: visibleWidth(s.cmdline) }
-    : s.focus === "transcript"
-      ? { row: tCur.row - scroll, col: tCur.col }
-      : { row: size.transcript + 1 + pCur.row - pScroll, col: pCur.col + 2 };
-  cursor.row = clamp(cursor.row, 0, rows - 1);
-  cursor.col = clamp(cursor.col, 0, cols - 1);
-  return { lines: out, cursor, bar: s.mode[0] === "i" || s.mode[0] === "c" };
+  let cursor = v.screen.cursor;
+  v.prompt.forEach((line, i) => {
+    const at = line.indexOf(CURSOR_MARKER);
+    if (at >= 0 && v.focus === "prompt")
+      cursor = { row: lines.length, col: 2 + visibleWidth(line.slice(0, at)), shape: 6, visible: true };
+    lines.push((i ? "  " : "› ") + line.replace(/\x1b_pi:.*?\x07/g, "")); // the real cursor replaces the editor's
+  });
+  return {
+    lines: lines.slice(0, rows),
+    cursor: { ...cursor, row: Math.min(cursor.row, rows - 1), col: Math.min(cursor.col, cols - 1) },
+  };
 }

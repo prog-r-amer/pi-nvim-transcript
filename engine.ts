@@ -16,7 +16,49 @@ const SETUP = String.raw`
 local ch, name = ...
 local api = vim.api
 local buf
-local starts = {} -- 1-based line of each message's header
+local starts, roles = {}, {} -- 1-based first line of each message, and who it is from
+local ns = api.nvim_create_namespace("pi-nvim")
+
+-- Override these in your config to change the colors.
+api.nvim_set_hl(0, "PiUserBorder", { default = true, link = "DiagnosticInfo" })
+api.nvim_set_hl(0, "PiAssistantBorder", { default = true, link = "DiagnosticOk" })
+local function border_hl(i) return roles[i] == "user" and "PiUserBorder" or "PiAssistantBorder" end
+
+-- The left border. As the status column it also covers the rows of wrapped lines.
+function _G.pi_nvim_column()
+  local at = 0
+  for i, s in ipairs(starts) do if s <= vim.v.lnum then at = i end end
+  if at == 0 then return "  " end
+  return "%#" .. border_hl(at) .. "#│ "
+end
+
+-- The top and bottom borders: virtual lines, so the cursor cannot land on them.
+local function decorate()
+  api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  local rule = string.rep("─", 500) -- cut off at the window's edge
+  for i, s in ipairs(starts) do
+    local last = (starts[i + 1] or api.nvim_buf_line_count(buf) + 1) - 1
+    local function border(line, corner, above)
+      api.nvim_buf_set_extmark(buf, ns, line - 1, 0, {
+        virt_lines = { { { corner .. rule, border_hl(i) } } },
+        virt_lines_above = above,
+        virt_lines_leftcol = true, -- start in the status column
+      })
+    end
+    border(s, "╭", true)
+    border(last, "╰", false)
+  end
+end
+
+-- Scrolling skips virtual lines at the window's edges, so bring the outer borders into view.
+local function reveal()
+  local line = api.nvim_win_get_cursor(0)[1]
+  if line == 1 and #starts > 0 then
+    vim.fn.winrestview({ topfill = 1 })
+  elseif line == api.nvim_buf_line_count(buf) and vim.fn.winline() == api.nvim_win_get_height(0) then
+    vim.cmd("normal! \5") -- <C-e>
+  end
+end
 
 local function focus_prompt() vim.rpcnotify(ch, "focus_prompt") end
 
@@ -25,8 +67,8 @@ local function jump(step)
   for i, s in ipairs(starts) do if s <= line then at = i end end
   local target = starts[math.max(1, math.min(at + step, #starts))]
   if target then
-    api.nvim_win_set_cursor(0, { target, 0 })
-    vim.cmd("normal! zt")
+    -- One filler line: the top border, without the bottom border of the message before.
+    vim.fn.winrestview({ lnum = target, col = 0, topline = target, topfill = 1 })
   end
 end
 
@@ -34,6 +76,10 @@ local function to_end(w)
   local n = api.nvim_buf_line_count(buf)
   -- The end of the line, not its start: a streaming paragraph can be taller than the window.
   api.nvim_win_set_cursor(w, { n, #api.nvim_buf_get_lines(buf, n - 1, n, false)[1] })
+  api.nvim_win_call(w, function()
+    vim.cmd("normal! zb") -- scroll now, so reveal() sees where the cursor ends up
+    reveal()
+  end)
 end
 
 local function setup()
@@ -51,7 +97,10 @@ local function setup()
   -- [0]: only while this buffer is shown, so other files opened here keep your settings.
   local wo = vim.wo[win][0]
   wo.number, wo.relativenumber, wo.signcolumn = false, false, "no"
+  wo.statuscolumn = "%!v:lua.pi_nvim_column()"
   wo.wrap, wo.linebreak, wo.smoothscroll = true, true, true
+
+  api.nvim_create_autocmd("CursorMoved", { buffer = buf, callback = reveal })
 
   local opts = { buffer = buf, nowait = true }
   for _, key in ipairs({ "i", "I", "a", "A", "o", "O" }) do vim.keymap.set("n", key, focus_prompt, opts) end
@@ -68,8 +117,8 @@ api.nvim_create_autocmd("TextYankPost", { callback = function()
 end })
 
 -- Replaces the transcript from 0-based line "from" on.
-function _G.pi_nvim_update(from, lines, new_starts)
-  starts = new_starts
+function _G.pi_nvim_update(from, lines, new_starts, new_roles)
+  starts, roles = new_starts, new_roles
   local last, follow = api.nvim_buf_line_count(buf), {}
   for _, w in ipairs(vim.fn.win_findbuf(buf)) do
     -- Follow new output when on the last line, unless in the middle of a selection.
@@ -79,6 +128,7 @@ function _G.pi_nvim_update(from, lines, new_starts)
   vim.bo[buf].modifiable = true
   api.nvim_buf_set_lines(buf, from, -1, false, lines)
   vim.bo[buf].modifiable = false
+  decorate()
   for _, w in ipairs(follow) do to_end(w) end
 end
 
@@ -110,7 +160,8 @@ export async function startEngine(on: EngineEvents, cols: number, rows: number, 
   return {
     input: (keys: string) => nvim.input(keys),
     paste: (text: string) => nvim.request("nvim_paste", [text, true, -1]),
-    update: (from: number, lines: string[], starts: number[]) => nvim.lua("pi_nvim_update(...)", [from, lines, starts]),
+    update: (from: number, lines: string[], starts: number[], roles: string[]) =>
+      nvim.lua("pi_nvim_update(...)", [from, lines, starts, roles]),
     toEnd: () => nvim.lua("pi_nvim_end()", []),
     resize: (cols: number, rows: number) => nvim.uiTryResize(cols, rows),
     kill: () => proc.kill(),

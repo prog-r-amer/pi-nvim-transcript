@@ -112,29 +112,52 @@ export class NvimScreen {
 export type Frame = { lines: string[]; cursor: Cursor };
 export type View = {
   screen: NvimScreen;
-  prompt: readonly string[]; // editor rows, with CURSOR_MARKER in one of them
+  prompt: readonly string[]; // the editor with its borders, with CURSOR_MARKER in one row
+  footer: readonly string[];
   focus: "prompt" | "nvim";
   running: boolean;
   notice: string;
 };
 
-export const nvimHeight = (promptRows: number, rows: number) => Math.max(1, rows - promptRows - 1);
+const PROMPT_MIN_ROWS = 4; // two lines of text between two borders
+const FOOTER_ROWS = 2;
+// nvim leaves room for the smallest prompt and the status line. A taller prompt covers its bottom rows,
+// so nvim is not resized (and does not reflow) while you type.
+export const nvimHeight = (rows: number) => Math.max(1, rows - PROMPT_MIN_ROWS - FOOTER_ROWS - 1);
+
+// The prompt at its smallest, around the cursor, so it covers nothing while you are in nvim.
+function collapse(prompt: readonly string[]) {
+  const text = prompt.slice(1, -1), shown = PROMPT_MIN_ROWS - 2;
+  const at = text.findIndex((line) => line.includes(CURSOR_MARKER));
+  const from = Math.max(0, Math.min(at, text.length - shown));
+  const more = ` +${text.length - shown} more lines`;
+  // The bottom border keeps its color: only its end makes way for the hint.
+  const border = prompt.at(-1)!.replace(new RegExp(`─{${more.length}}(?!.*─)`), more);
+  return [prompt[0], ...text.slice(from, from + shown), border];
+}
 
 export function render(v: View, cols: number, rows: number): Frame {
-  const height = nvimHeight(v.prompt.length, rows);
+  const height = nvimHeight(rows);
   // The grid lags a resize by one round trip, so it may briefly have the wrong size.
   const lines = Array.from({ length: height }, (_, i) => v.screen.rows[i] ?? "");
 
   const status = ` ${v.focus === "prompt" ? "PROMPT" : "NVIM"}  ${v.running ? "● working" : "○ idle"}  ${v.notice}`;
-  lines.push(v.screen.style("StatusLine") + [...status].slice(0, cols).join("").padEnd(cols));
+  const bottom = ["\x1b[2m" + [...status].slice(0, cols).join("")];
 
   let cursor = v.screen.cursor;
-  v.prompt.forEach((line, i) => {
+  const prompt = v.focus === "nvim" && v.prompt.length > PROMPT_MIN_ROWS ? collapse(v.prompt) : [...v.prompt];
+  while (prompt.length < PROMPT_MIN_ROWS) prompt.splice(-1, 0, "");
+  const footer = v.footer.slice(0, FOOTER_ROWS);
+  const top = Math.max(0, rows - 1 - prompt.length - footer.length); // of the status line
+  for (const line of prompt) {
     const at = line.indexOf(CURSOR_MARKER);
     if (at >= 0 && v.focus === "prompt")
-      cursor = { row: lines.length, col: 2 + visibleWidth(line.slice(0, at)), shape: 6, visible: true };
-    lines.push((i ? "  " : "› ") + line.replace(/\x1b_pi:.*?\x07/g, "")); // the real cursor replaces the editor's
-  });
+      cursor = { row: top + bottom.length, col: visibleWidth(line.slice(0, at)), shape: 6, visible: true };
+    // The real cursor replaces the editor's.
+    bottom.push(line.replace(/\x1b_pi:.*?\x07/g, ""));
+  }
+  bottom.push(...footer);
+  lines.splice(top, bottom.length, ...bottom);
   return {
     lines: lines.slice(0, rows),
     cursor: { ...cursor, row: Math.min(cursor.row, rows - 1), col: Math.min(cursor.col, cols - 1) },

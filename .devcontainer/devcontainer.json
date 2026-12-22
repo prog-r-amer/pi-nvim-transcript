@@ -7,7 +7,7 @@
   "remoteUser": "vscode",
   "initializeCommand": "sh .devcontainer/init.sh \"${localWorkspaceFolderBasename}\"",
   "postCreateCommand": {
-    "pi-config": "mkdir -p ~/.pi/agent && echo '{\"providers\":{\"anthropic\":{\"baseUrl\":\"http://keyproxy:8080\"}}}' > ~/.pi/agent/models.json",
+    "pi-config": "sudo chown -R $(id -u):$(id -g) ~/.pi && mkdir -p ~/.pi/agent",
     "get-pi": "npm install -g --prefix ~/.local --ignore-scripts @earendil-works/pi-coding-agent"
   },
   "workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}"

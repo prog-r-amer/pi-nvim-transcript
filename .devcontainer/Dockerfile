@@ -1,5 +1,3 @@
-FROM mcr.microsoft.com/devcontainers/base:alpine
-
-RUN apk add --no-cache nodejs npm neovim tree-sitter-markdown \
- && npm install -g pnpm yarn \
- && npm cache clean --force
+FROM ghcr.io/prog-r-amer/dotfiles/nvim:latest
+ENV PATH=/root/.local/bin:/bin
+ENV NPM_CONFIG_PREFIX=/root/.local                                                                                                                      

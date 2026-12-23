@@ -19,6 +19,15 @@ local api = vim.api
 local buf
 local starts, roles = {}, {} -- 1-based first line of each message, and who it is from
 local ns = api.nvim_create_namespace("pi-nvim")
+local levels = {} -- line -> fold level, for the lines of tool calls
+
+function _G.pi_nvim_fold() return levels[vim.v.lnum] or 0 end
+-- The last line the cursor is on: of the whole fold, if it is on a closed one.
+local function cursor_end(w)
+  local line = api.nvim_win_get_cursor(w)[1]
+  local fold = api.nvim_win_call(w, function() return vim.fn.foldclosedend(line) end)
+  return fold < 0 and line or fold
+end
 
 -- Override these in your config to change the colors.
 api.nvim_set_hl(0, "PiUserBorder", { default = true, link = "DiagnosticInfo" })
@@ -56,7 +65,7 @@ local function reveal()
   local line = api.nvim_win_get_cursor(0)[1]
   if line == 1 and #starts > 0 then
     vim.fn.winrestview({ topfill = 1 })
-  elseif line == api.nvim_buf_line_count(buf) and vim.fn.winline() == api.nvim_win_get_height(0) then
+  elseif cursor_end(0) == api.nvim_buf_line_count(buf) and vim.fn.winline() == api.nvim_win_get_height(0) then
     vim.cmd("normal! \5") -- <C-e>
   end
 end
@@ -100,6 +109,13 @@ local function setup()
   wo.number, wo.relativenumber, wo.signcolumn = false, false, "no"
   wo.statuscolumn = "%!v:lua.pi_nvim_column()"
   wo.wrap, wo.linebreak, wo.smoothscroll = true, true, true
+  -- Workaround for a use-after-free in nvim 0.13.0 that can crash it: virtual lines (our borders) plus
+  -- treesitter conceal (neovim/neovim#43311). It will be fixed in the next release; remove this then.
+  if vim.version.eq(vim.version(), { 0, 13, 0 }) then wo.conceallevel = 0 end
+  -- Tool calls start out closed. za and friends open them.
+  wo.foldmethod, wo.foldexpr, wo.foldlevel, wo.foldenable = "expr", "v:lua.pi_nvim_fold()", 0, true
+  wo.foldtext = "" -- the first line, highlighted as usual
+  vim.opt_local.fillchars:append({ fold = " " })
 
   api.nvim_create_autocmd("CursorMoved", { buffer = buf, callback = reveal })
 
@@ -118,13 +134,17 @@ api.nvim_create_autocmd("TextYankPost", { callback = function()
 end })
 
 -- Replaces the transcript from 0-based line "from" on.
-function _G.pi_nvim_update(from, lines, new_starts, new_roles)
-  starts, roles = new_starts, new_roles
+function _G.pi_nvim_update(from, lines, new_starts, new_roles, folds)
+  starts, roles, levels = new_starts, new_roles, {}
+  for _, f in ipairs(folds) do
+    levels[f[1]] = ">1"
+    for line = f[1] + 1, f[2] do levels[line] = 1 end
+  end
   local last, follow = api.nvim_buf_line_count(buf), {}
   for _, w in ipairs(vim.fn.win_findbuf(buf)) do
     -- Follow new output when on the last line, unless in the middle of a selection.
     local idle = w ~= api.nvim_get_current_win() or api.nvim_get_mode().mode == "n"
-    if idle and api.nvim_win_get_cursor(w)[1] == last then follow[#follow + 1] = w end
+    if idle and cursor_end(w) == last then follow[#follow + 1] = w end
   end
   vim.bo[buf].modifiable = true
   api.nvim_buf_set_lines(buf, from, -1, false, lines)
@@ -170,8 +190,8 @@ export async function startEngine(on: EngineEvents, cols: number, rows: number, 
   return {
     input: (keys: string) => nvim.input(keys),
     paste: (text: string) => nvim.request("nvim_paste", [text, true, -1]),
-    update: (from: number, lines: string[], starts: number[], roles: string[]) =>
-      nvim.lua("pi_nvim_update(...)", [from, lines, starts, roles]),
+    update: (from: number, lines: string[], starts: number[], roles: string[], folds: number[][]) =>
+      nvim.lua("pi_nvim_update(...)", [from, lines, starts, roles, folds]),
     toEnd: () => nvim.lua("pi_nvim_end()", []),
     resize: (cols: number, rows: number) => nvim.uiTryResize(cols, rows),
     kill: () => proc.kill(),

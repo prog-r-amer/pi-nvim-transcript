@@ -1,7 +1,7 @@
 // Node owns the terminal, the keyboard, the state and the agent.
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { inspect, parseArgs } from "node:util";
+import { inspect, parseArgs, stripVTControlCharacters } from "node:util";
 import {
   createAgentSession, createCodemodeExtension, createMcpExtension, createToolSearchExtension,
   DefaultResourceLoader, ExtensionSelectorComponent, FooterComponent, getAgentDir, getSelectListTheme,
@@ -48,6 +48,7 @@ const statuses = new Map<string, string>(); // set by extensions
 const lines = [""];
 const starts: number[] = []; // 1-based first line of each message
 const roles: ("user" | "assistant")[] = [];
+const tools: { id: string; first: number; last: number }[] = []; // each one is a fold in nvim
 let dirty = Infinity; // first line nvim has not seen yet
 
 function append(text: string) {
@@ -57,15 +58,17 @@ function append(text: string) {
   for (const p of parts.slice(1)) lines.push(p);
   changed();
 }
-// Drops blank lines at the end, keeping the last message's first line.
+// nvim hides virtual lines next to a closed fold, so a tool call keeps one blank line after it for the border.
+const afterTool = () => (tools.at(-1)?.last ?? -1) + 1; // that line, 1-based
+// Drops blank lines at the end, keeping it and the last message's first line.
 function trim() {
-  while (lines.length > (starts.at(-1) ?? 1) && lines.at(-1) === "") lines.pop();
+  while (lines.length > Math.max(starts.at(-1) ?? 1, afterTool()) && lines.at(-1) === "") lines.pop();
   dirty = Math.min(dirty, lines.length - 1);
 }
 // Starts a new paragraph.
 function paragraph(text: string) {
   trim();
-  append((lines.at(-1) === "" ? "" : "\n\n") + text);
+  append((lines.length === afterTool() ? "\n" : lines.at(-1) === "" ? "" : "\n\n") + text);
 }
 // The buffer holds only message text. nvim draws the borders between messages as virtual lines.
 function open(r: "user" | "assistant") {
@@ -82,11 +85,45 @@ function block(text: string) {
 }
 
 type Content = string | { type: string; text?: string }[];
+const plain = (c: Content) => typeof c === "string" ? c : c.map((b) => (b.type === "text" ? b.text : "[image]")).join("\n");
 function showUser(c: Content) {
   open("user");
-  append(typeof c === "string" ? c : c.map((b) => (b.type === "text" ? b.text : "[image]")).join("\n"));
+  append(plain(c));
 }
-function showTool(name: string, args: unknown) { block(`> ${name} ${JSON.stringify(args).slice(0, 100)}`); }
+// A code block, so markdown leaves the text alone. Long output is cut off.
+function fenced(text: string) {
+  const all = stripVTControlCharacters(text).replaceAll("\r", "").trimEnd().split("\n");
+  const shown = all.length > 500 ? [...all.slice(0, 500), `… ${all.length - 500} more lines`] : all;
+  const fence = "~".repeat(shown.reduce((n, l) => Math.max(n, (/^\s*(~*)/.exec(l)![1].length) + 1), 3));
+  return [fence, ...shown, fence];
+}
+// Folded, a tool call is its first line. Inside are the arguments, and the result once there is one.
+function showTool(id: string, name: string, args: Record<string, unknown>) {
+  const values = Object.entries(args ?? {}).map(([k, v]) => {
+    const s = typeof v === "string" ? v : JSON.stringify(v);
+    return s.includes("\n") ? `${k}:\n${s}` : `${k}: ${s}`;
+  });
+  const text = [`> ${name} ${JSON.stringify(args).slice(0, 100)}`, ...fenced(values.join("\n"))];
+  block(text.join("\n"));
+  // nvim also hides virtual lines above a closed fold, so a message cannot start with one.
+  if (lines.length - text.length + 1 === starts.at(-1)) lines.splice(-text.length, 0, "");
+  tools.push({ id, first: lines.length - text.length + 1, last: lines.length });
+  append("\n");
+}
+// Goes inside the call's fold, which by now may have other things after it.
+function showResult(id: string, content: Content | undefined, isError: boolean) {
+  const tool = tools.findLast((t) => t.id === id);
+  if (!tool) return;
+  const added = [isError ? "error:" : "result:", ...fenced(plain(content ?? []))];
+  const end = tool.last;
+  lines.splice(end, 0, ...added);
+  for (let i = 0; i < starts.length; i++) if (starts[i] > end) starts[i] += added.length;
+  for (const t of tools) if (t.first > end) { t.first += added.length; t.last += added.length; }
+  tool.last += added.length;
+  if (isError) lines[tool.first - 1] += " ✗";
+  dirty = Math.min(dirty, isError ? tool.first - 1 : end);
+  changed();
+}
 
 // ── output ────────────────────────────────────────────────────────────
 // Streamed text: at most one frame and one transcript sync per 16 ms. Keys and nvim's redraws draw at once.
@@ -100,7 +137,7 @@ async function syncTranscript() {
   const from = dirty;
   dirty = Infinity;
   // Can wait a while: nvim holds API calls during a half-typed "r", "f", etc.
-  await engine!.update(from, lines.slice(from), starts, roles).catch((e) => { state.notice = `nvim: ${e.message}`; });
+  await engine!.update(from, lines.slice(from), starts, roles, tools.map((t) => [t.first, t.last])).catch((e) => { state.notice = `nvim: ${e.message}`; });
   syncing = false;
   if (dirty !== Infinity) changed();
 }
@@ -290,10 +327,11 @@ for (const m of session.messages) {
   } else if (m.role === "assistant") {
     for (const b of m.content) {
       if (b.type === "text") block(b.text);
-      if (b.type === "toolCall") showTool(b.name, b.arguments);
+      if (b.type === "toolCall") showTool(b.id, b.name, b.arguments);
     }
     if (m.stopReason === "error") block(`**Error:** ${m.errorMessage}`);
-  } else if (m.role === "compactionSummary") block(`**Earlier conversation, summarized:**\n\n${m.summary}`);
+  } else if (m.role === "toolResult") showResult(m.toolCallId, m.content, m.isError);
+  else if (m.role === "compactionSummary") block(`**Earlier conversation, summarized:**\n\n${m.summary}`);
 }
 // Before extensions start: some draw with the theme as they load.
 initTheme(settingsManager.getTheme());
@@ -384,7 +422,10 @@ session.subscribe((event) => {
         block(`**Error:** ${event.message.errorMessage}`);
       break;
     case "tool_execution_start":
-      showTool(event.toolName, event.args);
+      showTool(event.toolCallId, event.toolName, event.args);
+      break;
+    case "tool_execution_end":
+      showResult(event.toolCallId, event.result?.content, event.isError);
       break;
   }
   changed();

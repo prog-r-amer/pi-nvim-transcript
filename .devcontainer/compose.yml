@@ -4,28 +4,11 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    userns_mode: "${USERNS_MODE:-}"
     volumes:
       - ..:/workspaces/${PROJECT_NAME}:Z
-      - pi-data:/home/vscode/.pi
+      - pi-data:/root/.pi
       # read-only: init.sh runs on the host, so the container must not be able to edit it
       - .:/workspaces/${PROJECT_NAME}/.devcontainer:ro
-      # read-only: nvim config is code that also runs on the host
-      - ${HOME}/.config/nvim:/home/vscode/.config/nvim:ro,z
-    environment:
-      ANTHROPIC_BASE_URL: http://keyproxy:8080
-      ANTHROPIC_API_KEY: dummy-replaced-by-keyproxy
-    depends_on:
-      - keyproxy
-  keyproxy:
-    image: docker.io/library/nginx:alpine
-    restart: unless-stopped
-    environment:
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:?set ANTHROPIC_API_KEY on the host}
-      NGINX_ENVSUBST_FILTER: ANTHROPIC_    # only substitute this variable in the template
-    volumes:
-      - ./keyproxy/default.conf.template:/etc/nginx/templates/default.conf.template:ro
-    # no "ports:" on purpose: reachable only from the compose network, not from your host/LAN
 volumes:
   pi-data:
     name: pi-data # fixed name, so it can be shared across projects

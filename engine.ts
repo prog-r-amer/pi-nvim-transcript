@@ -1,6 +1,7 @@
 // The nvim side: a real nvim that draws the transcript into a grid we receive over RPC (see view.ts).
 import { spawn } from "node:child_process";
 import { attach } from "neovim";
+import { log } from "./log.ts";
 
 export type EngineEvents = {
   redraw: (...events: any[]) => void; // :help ui-events
@@ -142,13 +143,22 @@ else api.nvim_create_autocmd("VimEnter", { once = true, callback = function() vi
 
 export async function startEngine(on: EngineEvents, cols: number, rows: number, nvimArgs: string[] = []) {
   const quiet = () => {};
-  const logger: any = { info: quiet, warn: quiet, error: quiet, debug: quiet, verbose: quiet, silly: quiet };
+  const report = (...args: unknown[]) => log("neovim client:", ...args);
+  const logger: any = { info: quiet, warn: report, error: report, debug: quiet, verbose: quiet, silly: quiet };
   // nvim cannot see the terminal, so tell it what its own TUI would have detected.
   const truecolor = /truecolor|24bit/i.test(process.env.COLORTERM ?? "");
-  const args = ["--embed", "-n", "--cmd", `set ${truecolor ? "" : "no"}termguicolors`, ...nvimArgs, TRANSCRIPT];
-  const proc = spawn("nvim", args, { stdio: ["pipe", "pipe", "ignore"] });
+  // g:pi_nvim is set before your config loads, so it can tell it is running here.
+  const args = [
+    "--embed", "-n", "--cmd", "let g:pi_nvim = 1", "--cmd", `set ${truecolor ? "" : "no"}termguicolors`,
+    ...nvimArgs, TRANSCRIPT,
+  ];
+  const proc = spawn("nvim", args, { stdio: ["pipe", "pipe", "pipe"] });
+  proc.stderr.on("data", (d) => log("nvim stderr:", String(d).trimEnd()));
   await new Promise<void>((resolve, reject) => { proc.once("spawn", resolve); proc.once("error", reject); });
-  proc.once("exit", () => on.exit());
+  proc.once("exit", (code, signal) => {
+    log("nvim exit", code, signal);
+    setTimeout(on.exit, 100); // let the last of stderr arrive
+  });
 
   const nvim = attach({ proc, options: { logger } });
   nvim.on("notification", (method: string, args: any[]) => (on as any)[method]?.(...args));

@@ -1,7 +1,7 @@
 // Node owns the terminal, the keyboard, the state and the agent.
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { parseArgs } from "node:util";
+import { inspect, parseArgs } from "node:util";
 import {
   createAgentSession, createCodemodeExtension, createMcpExtension, createToolSearchExtension,
   DefaultResourceLoader, ExtensionSelectorComponent, FooterComponent, getAgentDir, getSelectListTheme,
@@ -12,8 +12,10 @@ import {
   type Component, Editor, getKeybindings, parseKey, ProcessTerminal, setKeybindings, StdinBuffer, TuiMainScreen, type TUI,
 } from "@earendil-works/pi-tui";
 import { startEngine } from "./engine.ts";
+import { log, LOG_FILE } from "./log.ts";
 import { type Dialog, login } from "./login.ts";
-import { NvimScreen, nvimHeight, render, type View } from "./view.ts";
+import { createUIContext } from "./ui.ts";
+import { dialogWidth, NvimScreen, nvimHeight, render, type View } from "./view.ts";
 
 const KEYS = { abort: "ctrl+c", switchSide: "ctrl+s", leavePrompt: "escape" }; // everything else goes to whichever side has focus
 
@@ -36,8 +38,11 @@ const editor = new Editor(
 );
 editor.focused = true; // always mark the cursor; render() decides whether to use it
 
-// One of pi's dialogs, shown in place of the prompt. It gets all the keys.
-let dialog: Dialog | undefined;
+// Dialogs float over the screen. The one on top gets all the keys.
+let dialog: Dialog | undefined; // /login
+const extensionDialogs: Dialog[] = [];
+const topDialog = () => extensionDialogs.at(-1) ?? dialog;
+const statuses = new Map<string, string>(); // set by extensions
 
 // The whole transcript is one nvim buffer.
 const lines = [""];
@@ -108,11 +113,14 @@ function draw() {
   editor.borderColor = state.focus === "prompt"
     ? theme().getThinkingBorderColor(session.thinkingLevel)
     : (s) => theme().fg("borderMuted", s);
-  const prompt = (dialog ?? editor).render(cols);
+  const prompt = editor.render(cols);
   const height = nvimHeight(rows), key = `${cols}x${height}`;
   if (key !== nvimSize && engine) { nvimSize = key; engine.resize(cols, height).catch(() => {}); }
 
-  const { lines, cursor } = render({ ...state, prompt, footer: footer.render(cols) }, cols, rows);
+  const notice = [...statuses.values(), state.notice].join("  ").replace(/\s*\n\s*/g, " ");
+  const { lines, cursor } = render(
+    { ...state, notice, prompt, footer: footer.render(cols), dialog: topDialog()?.render(dialogWidth(cols)) }, cols, rows,
+  );
   let out = "\x1b[?2026h\x1b[?25l";
   lines.forEach((l, i) => { if (l !== painted[i]) out += `\x1b[${i + 1};1H\x1b[0m${l}\x1b[0m\x1b[K`; });
   painted = lines;
@@ -126,6 +134,19 @@ function show(next?: Dialog) {
   dialog = next;
   if (next && "focused" in next) next.focused = true;
   focus("prompt");
+}
+
+// The last one opened is on top.
+function openDialog(next: Dialog) {
+  if ("focused" in next) next.focused = true;
+  extensionDialogs.push(next);
+  draw();
+}
+function closeDialog(old: Dialog) {
+  const i = extensionDialogs.indexOf(old);
+  if (i >= 0) extensionDialogs.splice(i, 1);
+  old.dispose?.();
+  draw();
 }
 
 // ── terminal ──────────────────────────────────────────────────────────
@@ -274,9 +295,32 @@ for (const m of session.messages) {
     if (m.stopReason === "error") block(`**Error:** ${m.errorMessage}`);
   } else if (m.role === "compactionSummary") block(`**Earlier conversation, summarized:**\n\n${m.summary}`);
 }
-await session.bindExtensions({});
-
+// Before extensions start: some draw with the theme as they load.
 initTheme(settingsManager.getTheme());
+await session.bindExtensions({
+  mode: "tui",
+  uiContext: createUIContext({
+    tui, theme,
+    ready: () => inTerminal,
+    open: openDialog,
+    close: closeDialog,
+    // Anything longer than the status line, or worth keeping, goes in the transcript.
+    notify(message, type) {
+      if (type === "info" && !message.includes("\n")) state.notice = message;
+      else block(`**${type}:** ${message}`);
+      changed();
+    },
+    setStatus(key, text) {
+      if (text) statuses.set(key, text);
+      else statuses.delete(key);
+      changed();
+    },
+    getEditorText: () => editor.getExpandedText(),
+    setEditorText: (text) => { editor.setText(text); changed(); },
+    pasteToEditor: (text) => { editor.handleInput(`\x1b[200~${text}\x1b[201~`); changed(); },
+  }),
+  onError: (e) => { block(`**Extension error:** ${e.extensionPath}: ${e.error}`); },
+});
 let branch: string | null = null;
 try { branch = execFileSync("git", ["branch", "--show-current"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() || null; }
 catch {} // not a repository
@@ -313,6 +357,14 @@ async function submit(text: string) {
 editor.onSubmit = (text) => void submit(text);
 
 session.subscribe((event) => {
+  // Breadcrumbs: what was going on just before a crash. No message text.
+  if (event.type === "tool_execution_start") log(event.type, event.toolName, JSON.stringify(event.args)?.slice(0, 200));
+  else if (event.type === "message_end" && event.message.role === "assistant")
+    log(event.type, event.message.stopReason, event.message.errorMessage ?? "");
+  else if (event.type === "message_update") {
+    const { type } = event.assistantMessageEvent;
+    if (!type.endsWith("_delta")) log(type);
+  } else log(event.type);
   switch (event.type) {
     case "agent_start": state.running = true; break;
     case "agent_settled": state.running = false; break;
@@ -357,7 +409,8 @@ async function abort() {
 
 const stdin = new StdinBuffer(); // splits chunks into whole keys
 stdin.on("data", (data) => {
-  if (dialog) { dialog.handleInput?.(data); return draw(); }
+  const open = topDialog();
+  if (open) { open.handleInput?.(data); return draw(); }
   const key = parseKey(data);
   if (key === KEYS.abort) return void abort();
   if (key === KEYS.switchSide) return focus(state.focus === "nvim" ? "prompt" : "nvim");
@@ -367,13 +420,24 @@ stdin.on("data", (data) => {
   draw();
 });
 stdin.on("paste", (text) => {
-  if (!dialog && state.focus === "nvim") return void engine?.paste(text);
-  (dialog ?? editor).handleInput?.(`\x1b[200~${text}\x1b[201~`);
+  const open = topDialog();
+  if (!open && state.focus === "nvim") return void engine?.paste(text);
+  (open ?? editor).handleInput?.(`\x1b[200~${text}\x1b[201~`);
   draw();
 });
 
-process.on("uncaughtException", (e) => { leaveTerminal(); console.error(e); process.exit(1); });
-process.on("SIGTERM", () => quit());
+// Also gets unhandled rejections.
+process.on("uncaughtException", (e, origin) => {
+  log(origin, inspect(e));
+  leaveTerminal();
+  process.stderr.write(`${inspect(e)}\nLogged in ${LOG_FILE}\n`);
+  process.exit(1);
+});
+// The stack shows who called process.exit().
+process.on("exit", (code) => log("exit", code, new Error().stack));
+process.on("SIGHUP", () => { log("SIGHUP"); quit(129); });
+log("start", process.argv.slice(2), "node", process.version, "session", session.sessionId);
+process.on("SIGTERM", () => { log("SIGTERM"); quit(); });
 enterTerminal();
 process.stdin.on("data", (d) => stdin.process(d));
 process.stdin.resume(); // the session picker leaves it paused

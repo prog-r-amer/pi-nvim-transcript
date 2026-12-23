@@ -1,5 +1,5 @@
 // Drawing: nvim's grid on top, a status line, and the prompt below. No I/O.
-import { CURSOR_MARKER, visibleWidth } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, sliceByColumn, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 type Highlight = Record<string, any>; // as in :help ui-event-hl_attr_define
 type Cell = { text: string; hl: number }; // the right half of a wide character is ""
@@ -117,6 +117,7 @@ export type View = {
   focus: "prompt" | "nvim";
   running: boolean;
   notice: string;
+  dialog?: readonly string[]; // floats over everything else, dialogWidth() columns wide
 };
 
 const PROMPT_MIN_ROWS = 4; // two lines of text between two borders
@@ -124,6 +125,36 @@ const FOOTER_ROWS = 2;
 // nvim leaves room for the smallest prompt and the status line. A taller prompt covers its bottom rows,
 // so nvim is not resized (and does not reflow) while you type.
 export const nvimHeight = (rows: number) => Math.max(1, rows - PROMPT_MIN_ROWS - FOOTER_ROWS - 1);
+
+export const dialogWidth = (cols: number) => Math.max(1, Math.min(100, cols - 4) - 4); // inside the box
+
+// Draws the dialog in a box centered over lines. Returns where its cursor ends up, if it has one.
+function float(lines: string[], dialog: readonly string[], cols: number, rows: number): Cursor | undefined {
+  const inner = dialogWidth(cols), width = inner + 4;
+  const left = Math.max(0, Math.floor((cols - width) / 2));
+  // A dialog too tall for the screen scrolls to keep its cursor in view.
+  const room = Math.max(1, rows - 2);
+  const at = dialog.findIndex((line) => line.includes(CURSOR_MARKER));
+  const from = Math.max(0, Math.min(at - room + 1, dialog.length - room));
+  const shown = dialog.slice(from, from + room);
+  const box = [
+    `╭${"─".repeat(width - 2)}╮`,
+    ...shown.map((row) => `│ ${truncateToWidth(row.replace(/\x1b_pi:.*?\x07/g, ""), inner, "", true)}\x1b[0m │`),
+    `╰${"─".repeat(width - 2)}╯`,
+  ];
+  const top = Math.max(0, Math.floor((rows - box.length) / 2));
+  box.slice(0, rows).forEach((row, i) => {
+    const under = lines[top + i] ?? "";
+    const before = sliceByColumn(under, 0, left, true);
+    const after = sliceByColumn(under, left + width, Math.max(0, cols - left - width), true);
+    const gap = cols - left - width - visibleWidth(after);
+    lines[top + i] = before + "\x1b[0m" + " ".repeat(left - visibleWidth(before)) + row + "\x1b[0m"
+      + (after ? " ".repeat(Math.max(0, gap)) + after : "");
+  });
+  if (at < 0) return;
+  const col = left + 2 + visibleWidth(dialog[at].slice(0, dialog[at].indexOf(CURSOR_MARKER)));
+  return { row: top + 1 + at - from, col, shape: 6, visible: true };
+}
 
 // The prompt at its smallest, around the cursor, so it covers nothing while you are in nvim.
 function collapse(prompt: readonly string[]) {
@@ -142,7 +173,7 @@ export function render(v: View, cols: number, rows: number): Frame {
   const lines = Array.from({ length: height }, (_, i) => v.screen.rows[i] ?? "");
 
   const status = ` ${v.focus === "prompt" ? "PROMPT" : "NVIM"}  ${v.running ? "● working" : "○ idle"}  ${v.notice}`;
-  const bottom = ["\x1b[2m" + [...status].slice(0, cols).join("")];
+  const bottom = ["\x1b[2m" + truncateToWidth(status, cols, "")];
 
   let cursor = v.screen.cursor;
   const prompt = v.focus === "nvim" && v.prompt.length > PROMPT_MIN_ROWS ? collapse(v.prompt) : [...v.prompt];
@@ -158,6 +189,7 @@ export function render(v: View, cols: number, rows: number): Frame {
   }
   bottom.push(...footer);
   lines.splice(top, bottom.length, ...bottom);
+  if (v.dialog) cursor = float(lines, v.dialog, cols, rows) ?? { ...cursor, visible: false };
   return {
     lines: lines.slice(0, rows),
     cursor: { ...cursor, row: Math.min(cursor.row, rows - 1), col: Math.min(cursor.col, cols - 1) },

@@ -1,1 +1,4 @@
 node_modules/
+# core dumps from "npm run debug"; they can contain secrets
+/core
+/core.*

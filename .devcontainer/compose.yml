@@ -1,6 +1,6 @@
 services:
   dev:
-    command: sleep infinity          # keep the container alive for VS Code
+    command: sleep infinity # keep the container alive for VS Code
     build:
       context: .
       dockerfile: Dockerfile

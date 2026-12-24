@@ -1,18 +1,46 @@
 {
-  "name": "pi-nvim",
+  "name": "@prog-r-amer/pi-nvim-transcript",
   "version": "1.0.0",
-  "scripts": {
-    "start": "nub main.ts"
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/prog-r-amer/pi-nvim-transcript.git"
   },
+  "bin": {
+    "pi-nvim-transcript": "dist/main.js"
+  },
+  "files": [
+    "dist"
+  ],
   "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "start": "nub src/main.ts",
+    "check": "tsc && oxlint src test && oxfmt --check src test",
+    "test": "node --test --test-concurrency=4 --test-timeout=60000 'test/**/*.test.ts'",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && cp src/nvim/nvim.lua dist/nvim/",
+    "prepack": "npm run build",
+    "prepublishOnly": "npm run check && npm test",
+    "release": "npm publish",
+    "bundle": "node scripts/bundle.mjs"
+  },
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "^1.11.0",
-    "@earendil-works/pi-tui": "^1.11.0",
+    "@earendil-works/pi-coding-agent": "1.11.0",
+    "@earendil-works/pi-tui": "1.11.0",
+    "@effect/platform-node": "4.2.2",
+    "effect": "4.2.2",
     "neovim": "^5.5.0"
   },
   "devDependencies": {
     "@nubjs/nub": "^0.11.8",
     "@types/node": "^26.6.12",
+    "esbuild": "0.28.2",
+    "oxfmt": "^0.84.0",
+    "oxlint": "^1.99.0",
     "typescript": "^7.1.2"
+  },
+  "engines": {
+    "node": ">=22.19.0"
   }
 }

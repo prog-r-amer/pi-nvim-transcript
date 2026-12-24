@@ -1,27 +1,11 @@
-// The nvim side: a real nvim that draws the transcript into a grid we receive over RPC (see view.ts).
-import { spawn } from "node:child_process";
-import { attach } from "neovim";
-import { log } from "./log.ts";
-
-export type EngineEvents = {
-  redraw: (...events: any[]) => void; // :help ui-events
-  ready: () => void; // your config has loaded and the transcript is on screen
-  focus_prompt: () => void;
-  yank: (text: string) => void;
-  exit: () => void;
-};
-
-const TRANSCRIPT = "pi-nvim://transcript";
-
-const SETUP = String.raw`
 local ch, name = ...
 local api = vim.api
 local buf
 local starts, roles = {}, {} -- 1-based first line of each message, and who it is from
-local ns = api.nvim_create_namespace("pi-nvim")
+local ns = api.nvim_create_namespace("pi-nvim-transcript")
 local levels = {} -- line -> fold level, for the lines of tool calls
 
-function _G.pi_nvim_fold() return levels[vim.v.lnum] or 0 end
+function _G.pi_nvim_transcript_fold() return levels[vim.v.lnum] or 0 end
 -- The last line the cursor is on: of the whole fold, if it is on a closed one.
 local function cursor_end(w)
   local line = api.nvim_win_get_cursor(w)[1]
@@ -35,7 +19,7 @@ api.nvim_set_hl(0, "PiAssistantBorder", { default = true, link = "DiagnosticOk" 
 local function border_hl(i) return roles[i] == "user" and "PiUserBorder" or "PiAssistantBorder" end
 
 -- The left border. As the status column it also covers the rows of wrapped lines.
-function _G.pi_nvim_column()
+function _G.pi_nvim_transcript_column()
   local at = 0
   for i, s in ipairs(starts) do if s <= vim.v.lnum then at = i end end
   if at == 0 then return "  " end
@@ -107,13 +91,13 @@ local function setup()
   -- [0]: only while this buffer is shown, so other files opened here keep your settings.
   local wo = vim.wo[win][0]
   wo.number, wo.relativenumber, wo.signcolumn = false, false, "no"
-  wo.statuscolumn = "%!v:lua.pi_nvim_column()"
+  wo.statuscolumn = "%!v:lua.pi_nvim_transcript_column()"
   wo.wrap, wo.linebreak, wo.smoothscroll = true, true, true
   -- Workaround for a use-after-free in nvim 0.13.0 that can crash it: virtual lines (our borders) plus
   -- treesitter conceal (neovim/neovim#43311). It will be fixed in the next release; remove this then.
   if vim.version.eq(vim.version(), { 0, 13, 0 }) then wo.conceallevel = 0 end
   -- Tool calls start out closed. za and friends open them.
-  wo.foldmethod, wo.foldexpr, wo.foldlevel, wo.foldenable = "expr", "v:lua.pi_nvim_fold()", 0, true
+  wo.foldmethod, wo.foldexpr, wo.foldlevel, wo.foldenable = "expr", "v:lua.pi_nvim_transcript_fold()", 0, true
   wo.foldtext = "" -- the first line, highlighted as usual
   vim.opt_local.fillchars:append({ fold = " " })
 
@@ -134,7 +118,7 @@ api.nvim_create_autocmd("TextYankPost", { callback = function()
 end })
 
 -- Replaces the transcript from 0-based line "from" on.
-function _G.pi_nvim_update(from, lines, new_starts, new_roles, folds)
+function _G.pi_nvim_transcript_update(from, lines, new_starts, new_roles, folds)
   starts, roles, levels = new_starts, new_roles, {}
   for _, f in ipairs(folds) do
     levels[f[1]] = ">1"
@@ -153,47 +137,9 @@ function _G.pi_nvim_update(from, lines, new_starts, new_roles, folds)
   for _, w in ipairs(follow) do to_end(w) end
 end
 
-function _G.pi_nvim_end()
+function _G.pi_nvim_transcript_end()
   for _, w in ipairs(vim.fn.win_findbuf(buf)) do to_end(w) end
 end
 
 if vim.v.vim_did_enter == 1 then setup()
 else api.nvim_create_autocmd("VimEnter", { once = true, callback = function() vim.schedule(setup) end }) end
-`;
-
-export async function startEngine(on: EngineEvents, cols: number, rows: number, nvimArgs: string[] = []) {
-  const quiet = () => {};
-  const report = (...args: unknown[]) => log("neovim client:", ...args);
-  const logger: any = { info: quiet, warn: report, error: report, debug: quiet, verbose: quiet, silly: quiet };
-  // nvim cannot see the terminal, so tell it what its own TUI would have detected.
-  const truecolor = /truecolor|24bit/i.test(process.env.COLORTERM ?? "");
-  // g:pi_nvim is set before your config loads, so it can tell it is running here.
-  const args = [
-    "--embed", "-n", "--cmd", "let g:pi_nvim = 1", "--cmd", `set ${truecolor ? "" : "no"}termguicolors`,
-    ...nvimArgs, TRANSCRIPT,
-  ];
-  const proc = spawn("nvim", args, { stdio: ["pipe", "pipe", "pipe"] });
-  proc.stderr.on("data", (d) => log("nvim stderr:", String(d).trimEnd()));
-  await new Promise<void>((resolve, reject) => { proc.once("spawn", resolve); proc.once("error", reject); });
-  proc.once("exit", (code, signal) => {
-    log("nvim exit", code, signal);
-    setTimeout(on.exit, 100); // let the last of stderr arrive
-  });
-
-  const nvim = attach({ proc, options: { logger } });
-  nvim.on("notification", (method: string, args: any[]) => (on as any)[method]?.(...args));
-  // --embed waits for a UI before loading your config, so this is in place before VimEnter.
-  await nvim.lua(SETUP, [await nvim.channelId, TRANSCRIPT]);
-  // ext_termcolors: report unset default colors as unset, so the terminal's own background shows.
-  await nvim.uiAttach(cols, rows, { ext_linegrid: true, ext_termcolors: true, rgb: true } as any);
-
-  return {
-    input: (keys: string) => nvim.input(keys),
-    paste: (text: string) => nvim.request("nvim_paste", [text, true, -1]),
-    update: (from: number, lines: string[], starts: number[], roles: string[], folds: number[][]) =>
-      nvim.lua("pi_nvim_update(...)", [from, lines, starts, roles, folds]),
-    toEnd: () => nvim.lua("pi_nvim_end()", []),
-    resize: (cols: number, rows: number) => nvim.uiTryResize(cols, rows),
-    kill: () => proc.kill(),
-  };
-}

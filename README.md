@@ -1,5 +1,7 @@
 # pi-nvim-transcript
 
+![A pi session with the conversation shown in a Neovim buffer above the prompt](screenshot.jpg)
+
 [Pi](https://github.com/earendil-works/pi) is the best harness, and neovim is the best editor.
 I often found myself annoyed that I cant use neovim shortcuts in the LLM responses, so I made this repo.
 

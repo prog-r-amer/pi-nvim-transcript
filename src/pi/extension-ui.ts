@@ -7,6 +7,8 @@ import {
   type Theme,
 } from "@earendil-works/pi-coding-agent";
 import { getKeybindings, type TUI } from "@earendil-works/pi-tui";
+import * as Effect from "effect/Effect";
+import { aborted } from "../abort.ts";
 import type { Dialog } from "../tui/dialogs.ts";
 
 export type UIHost = {
@@ -26,36 +28,39 @@ export const createUIContext = (host: UIHost): ExtensionUIContext => {
   // Resolves to what is passed to done(), or to undefined when the signal aborts or time runs out.
   const show = <T>(
     create: (done: (value: T) => void) => Dialog | Promise<Dialog>,
-    opts: ExtensionUIDialogOptions = {},
-  ) => {
-    return new Promise<T>((resolve, reject) => {
-      if (!host.attached() || opts.signal?.aborted) return resolve(undefined as T);
+    { signal, timeout }: ExtensionUIDialogOptions = {},
+  ): Promise<T> => {
+    const cancelled = undefined as T;
+    if (!host.attached() || signal?.aborted) return Promise.resolve(cancelled);
+    // Shows the dialog until done() is called, or until interrupted.
+    let answer: Effect.Effect<T, unknown> = Effect.suspend(() => {
       let dialog: Dialog | undefined,
         closed = false;
-      let timeout: NodeJS.Timeout | undefined;
-      const done = (value: T) => {
-        if (closed) return;
-        closed = true;
-        clearTimeout(timeout);
-        opts.signal?.removeEventListener("abort", cancel);
-        if (dialog) host.close(dialog);
-        resolve(value);
-      };
-      const cancel = () => done(undefined as T);
-      opts.signal?.addEventListener("abort", cancel, { once: true });
-      if (opts.timeout) timeout = setTimeout(cancel, opts.timeout);
-      Promise.resolve()
-        .then(() => create(done))
-        .then((created) => {
-          if (closed) return created.dispose?.();
-          host.open((dialog = created));
-        })
-        .catch((e) => {
-          closed = true;
-          clearTimeout(timeout);
-          reject(e);
-        });
+      return Effect.callback<T, unknown>((resume) => {
+        Promise.resolve()
+          .then(() => create((value) => resume(Effect.succeed(value))))
+          .then((created) => {
+            // It can be answered or cancelled before there is anything to show.
+            if (closed) return created.dispose?.();
+            host.open((dialog = created));
+          })
+          .catch((e) => resume(Effect.fail(e)));
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            closed = true;
+            if (dialog) host.close(dialog);
+          }),
+        ),
+      );
     });
+    if (signal) answer = Effect.raceFirst(answer, aborted(signal).pipe(Effect.as(cancelled)));
+    if (timeout)
+      answer = Effect.timeoutOrElse(answer, {
+        duration: timeout,
+        orElse: () => Effect.succeed(cancelled),
+      });
+    return Effect.runPromise(answer);
   };
   const select = (title: string, options: string[], opts?: ExtensionUIDialogOptions) =>
     show<string | undefined>(

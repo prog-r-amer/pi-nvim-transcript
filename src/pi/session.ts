@@ -161,18 +161,6 @@ const openSession = (flags: Flags, cwd: string) =>
 
 const summarized = (summary: string) => `**Earlier conversation, summarized:**\n\n${summary}`;
 
-// Shutting down must not hang on an extension.
-const within = (ms: number, done: Promise<void>) =>
-  new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    done
-      .catch((e) => log("shutdown:", e))
-      .finally(() => {
-        clearTimeout(timer);
-        resolve();
-      });
-  });
-
 // Shows a resumed conversation the way it looked live.
 const replay = (session: AgentSession, screen: Screen["Service"]) => {
   const { transcript, editor } = screen;
@@ -314,7 +302,12 @@ const make = (flags: Flags) =>
         createAgentSessionRuntime(createRuntime, { cwd, agentDir: getAgentDir(), sessionManager }),
       ),
       // Aborts the reply, lets extensions shut down and waits for credentials to be saved.
-      (r) => Effect.promise(() => within(5000, r.dispose())),
+      // Shutting down must not hang on an extension.
+      (r) =>
+        Effect.tryPromise({ try: () => r.dispose(), catch: (e) => e }).pipe(
+          Effect.timeout("5 seconds"),
+          Effect.catch((e) => Effect.sync(() => log("shutdown:", e))),
+        ),
     );
     if ((flags.resume || flags.continue) && runtime.modelFallbackMessage)
       screen.notice(runtime.modelFallbackMessage);

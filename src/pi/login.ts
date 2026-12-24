@@ -9,6 +9,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
 import * as Effect from "effect/Effect";
+import { aborted } from "../abort.ts";
 import type { Dialog } from "../tui/dialogs.ts";
 import { LoginCancelled } from "../errors.ts";
 
@@ -26,15 +27,7 @@ type Model = NonNullable<AgentSession["model"]>;
 
 /** Fails with LoginCancelled, interrupting `self`, as soon as the signal aborts. */
 const untilAborted = <A, E>(self: Effect.Effect<A, E>, signal: AbortSignal) =>
-  Effect.raceFirst(
-    self,
-    Effect.callback<never, LoginCancelled>((resume) => {
-      const abort = () => resume(Effect.fail(new LoginCancelled()));
-      if (signal.aborted) return abort();
-      signal.addEventListener("abort", abort, { once: true });
-      return Effect.sync(() => signal.removeEventListener("abort", abort));
-    }),
-  );
+  Effect.raceFirst(self, aborted(signal).pipe(Effect.andThen(Effect.fail(new LoginCancelled()))));
 
 export const listProviders = (runtime: Runtime) => {
   return runtime

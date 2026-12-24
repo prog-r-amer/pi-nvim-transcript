@@ -36,7 +36,7 @@ const untilAborted = <A, E>(self: Effect.Effect<A, E>, signal: AbortSignal) =>
     }),
   );
 
-const listProviders = (runtime: Runtime) => {
+export const listProviders = (runtime: Runtime) => {
   return runtime
     .getProviders()
     .flatMap((p) => {

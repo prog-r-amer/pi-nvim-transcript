@@ -3,4 +3,4 @@ dist/
 # core dumps from "npm run debug"; they can contain secrets
 /core
 /core.*
-bundle/
+out/

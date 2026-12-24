@@ -1,4 +1,4 @@
-// Records why pi-nvim-transcript stopped. Writes synchronously and never through console, which neovim replaces.
+// Records why pi-nvim-transcript stopped, if PI_NVIM_TRANSCRIPT_DEBUG is set. Writes synchronously and never through console, which neovim replaces.
 import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { inspect } from "node:util";
@@ -8,7 +8,15 @@ import * as Logger from "effect/Logger";
 
 export const LOG_FILE = join(getAgentDir(), "pi-nvim-transcript.log");
 
+const enabled = !!process.env.PI_NVIM_TRANSCRIPT_DEBUG;
+
+// Ends a crash report.
+export const logHint = enabled
+  ? `Logged in ${LOG_FILE}`
+  : "Set PI_NVIM_TRANSCRIPT_DEBUG=1 to write a log";
+
 export const log = (...parts: unknown[]) => {
+  if (!enabled) return;
   const text = parts
     .map((p) => (typeof p === "string" ? p : inspect(p, { breakLength: Infinity })))
     .join(" ");

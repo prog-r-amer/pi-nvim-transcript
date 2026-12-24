@@ -6,9 +6,9 @@ import {
   visibleWidth,
 } from "@earendil-works/pi-tui";
 
-import type { Cursor, NvimScreen } from "../nvim/grid.ts";
+import type { Cursor, NvimScreen, Scroll } from "../nvim/grid.ts";
 
-export type Frame = { lines: string[]; cursor: Cursor };
+export type Frame = { lines: string[]; cursor: Cursor; scrolls?: Scroll[] };
 export type View = {
   screen: NvimScreen;
   prompt: readonly string[]; // the editor with its borders, with CURSOR_MARKER in one row
@@ -17,6 +17,7 @@ export type View = {
   running: boolean;
   notice: string;
   dialog?: readonly string[]; // floats over everything else, dialogWidth() columns wide
+  scrolls?: readonly Scroll[]; // what screen did since the last frame
 };
 
 const PROMPT_MIN_ROWS = 4; // two lines of text between two borders
@@ -112,7 +113,12 @@ export const render = (v: View, cols: number, rows: number): Frame => {
   bottom.push(...footer);
   lines.splice(top, bottom.length, ...bottom);
   if (v.dialog) cursor = float(lines, v.dialog, cols, rows) ?? { ...cursor, visible: false };
+  // Scrolls stop short of what covers nvim, so that stays put. A dialog is in the way of all of them.
+  const scrolls = v.dialog
+    ? []
+    : v.scrolls?.map((s) => ({ ...s, bottom: Math.min(s.bottom, top) }));
   return {
+    scrolls,
     lines: lines.slice(0, rows),
     cursor: { ...cursor, row: Math.min(cursor.row, rows - 1), col: Math.min(cursor.col, cols - 1) },
   };
@@ -120,19 +126,33 @@ export const render = (v: View, cols: number, rows: number): Frame => {
 
 /** Turns frames into terminal output, writing only the lines that changed. */
 export class Painter {
-  private painted: string[] = [];
+  private painted: (string | undefined)[] = []; // undefined: not known
 
   /** Makes the next frame write every line. */
   reset() {
     this.painted = [];
   }
 
-  paint({ lines, cursor }: Frame): string {
+  paint({ lines, cursor, scrolls = [] }: Frame): string {
     let out = "\x1b[?2026h\x1b[?25l";
+    for (const s of scrolls) out += this.scroll(s);
     lines.forEach((l, i) => {
       if (l !== this.painted[i]) out += `\x1b[${i + 1};1H\x1b[0m${l}\x1b[0m\x1b[K`;
     });
-    this.painted = lines;
+    this.painted = [...lines];
     return `${out}\x1b[${cursor.row + 1};${cursor.col + 1}H\x1b[${cursor.shape} q${cursor.visible ? "\x1b[?25h" : ""}\x1b[?2026l`;
+  }
+
+  // Has the terminal move rows it already shows. paint() then writes whatever still differs.
+  private scroll({ top, bottom, n }: Scroll): string {
+    const height = bottom - top;
+    // A scroll region is at least two rows. After a reset there is nothing worth moving.
+    if (height < 2 || Math.abs(n) >= height || bottom > this.painted.length) return "";
+    const rows = this.painted.slice(top, bottom);
+    const blank = Array<undefined>(Math.abs(n)).fill(undefined);
+    const moved = n > 0 ? [...rows.slice(n), ...blank] : [...blank, ...rows.slice(0, n)];
+    this.painted.splice(top, height, ...moved);
+    // Set the region, scroll it, and give the whole screen back.
+    return `\x1b[0m\x1b[${top + 1};${bottom}r\x1b[${Math.abs(n)}${n > 0 ? "S" : "T"}\x1b[r`;
   }
 }

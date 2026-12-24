@@ -92,6 +92,7 @@ const make = Effect.gen(function* () {
       {
         ...state,
         screen: nvimScreen,
+        scrolls: nvimScreen.takeScrolls(),
         notice,
         prompt,
         footer: session.footer(cols),
@@ -133,9 +134,14 @@ const make = Effect.gen(function* () {
     }
     const name = parseKey(data);
     if (name === KEYS.abort) return void abort();
-    if (name === KEYS.switchSide) return focus(state.focus === "nvim" ? "prompt" : "nvim");
+    if (name === KEYS.switchSide) {
+      // The completion list closes with the prompt. Escape is how the editor is told.
+      if (editor.isShowingAutocomplete()) editor.handleInput("\x1b");
+      return focus(state.focus === "nvim" ? "prompt" : "nvim");
+    }
     if (state.focus === "nvim") return nvim?.input(toNvim(data, name));
-    if (name === KEYS.leavePrompt) return focus("nvim");
+    // While completing, Escape only closes the list.
+    if (name === KEYS.leavePrompt && !editor.isShowingAutocomplete()) return focus("nvim");
     editor.handleInput(data);
     draw();
   };
@@ -161,9 +167,8 @@ const make = Effect.gen(function* () {
       Queue.offerUnsafe(syncs, undefined);
     },
     focus_prompt: () => focus("prompt"),
-    // OSC 52: the terminal puts it on the system clipboard, also over SSH.
-    yank(text) {
-      terminal?.write(`\x1b]52;c;${Buffer.from(text).toString("base64")}\x07`);
+    copy(sequence) {
+      terminal?.write(sequence);
     },
   };
 
@@ -224,6 +229,12 @@ const make = Effect.gen(function* () {
       }),
 
     // Following the conversation.
+    reset() {
+      statuses.clear();
+      state.running = false;
+      state.notice = "";
+      transcript.reset();
+    },
     setRunning(running: boolean) {
       state.running = running;
     },

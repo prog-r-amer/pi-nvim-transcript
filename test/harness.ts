@@ -8,7 +8,9 @@ import { fileURLToPath } from "node:url";
 import { attach } from "neovim";
 import { fakeModel } from "./fake-model.ts";
 
-const MAIN = fileURLToPath(new URL("../src/main.ts", import.meta.url));
+// CI points this at the installed package, to test what gets published.
+const MAIN =
+  process.env.PI_NVIM_TRANSCRIPT_MAIN ?? fileURLToPath(new URL("../src/main.ts", import.meta.url));
 const PROVIDER = fileURLToPath(new URL("fixtures/fake-provider.ts", import.meta.url));
 const quiet = () => {};
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -55,6 +57,7 @@ export const start = async (
     PI_CODING_AGENT_DIR: box.agentDir,
     PI_NVIM_TRANSCRIPT_CLEAN: "1",
     PI_OFFLINE: "1",
+    PI_NVIM_TRANSCRIPT_DEBUG: "1",
     ...extraEnv,
   };
   await nvim.lua(
@@ -103,6 +106,18 @@ export const start = async (
     jobPid: async () => (await nvim.lua(`return vim.fn.jobpid(_G.job)`)) as number,
     // The app's own process, from its log.
     pid: () => Number([...box.log().matchAll(/\[(\d+)\] start /g)].at(-1)![1]),
+    // Collects what the app asks the terminal to put on the clipboard.
+    watchClipboard: () =>
+      nvim.lua(`_G.copied = {}
+        vim.api.nvim_create_autocmd("TermRequest", { callback = function(ev)
+          local data = ev.data.sequence:match("^\\27%]52;c;([%w+/=]*)")
+          if data then table.insert(_G.copied, vim.base64.decode(data)) end
+        end })`),
+    copied: () =>
+      until("a copy", async () => {
+        const all = (await nvim.lua(`return _G.copied`)) as string[];
+        return all.length ? all : false;
+      }),
     // Types in the prompt and sends it.
     async submit(text: string) {
       await app.send(text);

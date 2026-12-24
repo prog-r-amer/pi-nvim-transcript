@@ -31,6 +31,16 @@ test("an error thrown from a callback leaves the terminal and is logged", async 
   assert.ok(!alive(nvim), "nvim is still running");
 });
 
+test("without PI_NVIM_TRANSCRIPT_DEBUG nothing is logged", async (t) => {
+  const box = await sandbox(t);
+  const app = await start(t, box, [], { PI_NVIM_TRANSCRIPT_DEBUG: "" });
+  await app.ready();
+  await app.submit("/crash");
+  assert.equal(await app.exit(), 1);
+  await app.waitFor(/Set PI_NVIM_TRANSCRIPT_DEBUG=1/);
+  assert.equal(box.log(), "");
+});
+
 test("nvim missing: a message on the normal screen, and exit code 1", async (t) => {
   const app = await start(t, await sandbox(t), [], { PATH: "/nonexistent" });
   assert.equal(await app.exit(), 1);

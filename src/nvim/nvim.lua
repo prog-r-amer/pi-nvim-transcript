@@ -13,6 +13,15 @@ local function cursor_end(w)
   return fold < 0 and line or fold
 end
 
+-- Copying is left to your config. Its OSC 52 clipboard writes to nvim's terminal, and there is none here,
+-- so pass that on to ours. Nothing else is: we could not send the terminal's replies back.
+local ui_send = api.nvim_ui_send
+---@diagnostic disable-next-line: duplicate-set-field -- replaced on purpose
+function api.nvim_ui_send(data)
+  if data:find("^\27%]52;%a*;[^?]") then return vim.rpcnotify(ch, "copy", data) end
+  return ui_send(data)
+end
+
 -- Override these in your config to change the colors.
 api.nvim_set_hl(0, "PiUserBorder", { default = true, link = "DiagnosticInfo" })
 api.nvim_set_hl(0, "PiAssistantBorder", { default = true, link = "DiagnosticOk" })
@@ -27,10 +36,14 @@ function _G.pi_nvim_transcript_column()
 end
 
 -- The top and bottom borders: virtual lines, so the cursor cannot land on them.
-local function decorate()
-  api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+-- Only from the message holding the 0-based line "from": redoing them all on every streamed update is slow.
+local function decorate(from)
+  local first = 1
+  for i, s in ipairs(starts) do if s <= from + 1 then first = i end end
+  api.nvim_buf_clear_namespace(buf, ns, starts[first] and starts[first] - 1 or 0, -1)
   local rule = string.rep("─", 500) -- cut off at the window's edge
-  for i, s in ipairs(starts) do
+  for i = first, #starts do
+    local s = starts[i]
     local last = (starts[i + 1] or api.nvim_buf_line_count(buf) + 1) - 1
     local function border(line, corner, above)
       api.nvim_buf_set_extmark(buf, ns, line - 1, 0, {
@@ -107,15 +120,10 @@ local function setup()
   for _, key in ipairs({ "i", "I", "a", "A", "o", "O" }) do vim.keymap.set("n", key, focus_prompt, opts) end
   vim.keymap.set("n", "<C-n>", function() jump(vim.v.count1) end, opts)
   vim.keymap.set("n", "<C-p>", function() jump(-vim.v.count1) end, opts)
+  -- For your config: the settings above are applied after it has loaded, so change them from here.
+  api.nvim_exec_autocmds("User", { pattern = "PiNvimTranscript", data = { buf = buf, win = win } })
   vim.rpcnotify(ch, "ready")
 end
-
-api.nvim_create_autocmd("TextYankPost", { callback = function()
-  local e = vim.v.event
-  if e.operator == "y" then
-    vim.rpcnotify(ch, "yank", table.concat(e.regcontents, "\n") .. (e.regtype == "V" and "\n" or ""))
-  end
-end })
 
 -- Replaces the transcript from 0-based line "from" on.
 function _G.pi_nvim_transcript_update(from, lines, new_starts, new_roles, folds)
@@ -133,7 +141,7 @@ function _G.pi_nvim_transcript_update(from, lines, new_starts, new_roles, folds)
   vim.bo[buf].modifiable = true
   api.nvim_buf_set_lines(buf, from, -1, false, lines)
   vim.bo[buf].modifiable = false
-  decorate()
+  decorate(from)
   for _, w in ipairs(follow) do to_end(w) end
 end
 

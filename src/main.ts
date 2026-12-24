@@ -6,7 +6,7 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import { Stop } from "./errors.ts";
-import { log, LOG_FILE, logLayer } from "./log.ts";
+import { log, logHint, logLayer } from "./log.ts";
 import { Nvim, nvimLayer } from "./nvim/client.ts";
 import { Screen, screenLayer } from "./tui/screen.ts";
 import { type Flags, PiSession, sessionLayer } from "./pi/session.ts";
@@ -81,7 +81,7 @@ const main = Effect.gen(function* () {
 process.on("uncaughtException", (e, origin) => {
   log(origin, inspect(e));
   leaveTerminal();
-  process.stderr.write(`${inspect(e)}\nLogged in ${LOG_FILE}\n`);
+  process.stderr.write(`${inspect(e)}\n${logHint}\n`);
   process.exit(1);
 });
 // The stack shows who called process.exit().
@@ -106,7 +106,7 @@ NodeRuntime.runMain(main, {
     }
     const report = Cause.pretty(exit.cause);
     log("fatal", report);
-    process.stderr.write(`${report}\nLogged in ${LOG_FILE}\n`);
+    process.stderr.write(`${report}\n${logHint}\n`);
     process.exit(1);
   },
 });

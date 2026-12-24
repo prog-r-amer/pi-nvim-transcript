@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch: # run by hand to publish
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+      - uses: rhysd/action-setup-vim@v1
+        with:
+          neovim: true
+          version: v0.12.6
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - name: Bundle, pack and install
+        run: |
+          npm run build
+          npm pack ./out
+          npm install --global --prefix "$RUNNER_TEMP/global" ./*.tgz
+      - name: Test the installed package
+        run: npm test
+        env:
+          PI_NVIM_TRANSCRIPT_MAIN: ${{ runner.temp }}/global/bin/pi-nvim-transcript
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: package
+          path: "*.tgz"
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # push the version tag
+      id-token: write # npm trusted publishing
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v8
+        with:
+          name: package
+          path: package
+      - name: Tag the version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(tar -xOzf package/*.tgz package/package.json | jq -r .version)
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/v$version" -f sha="$GITHUB_SHA"
+      # Stages the tarball that was tested. It goes live once a maintainer approves it.
+      - run: npm stage publish ./package/*.tgz

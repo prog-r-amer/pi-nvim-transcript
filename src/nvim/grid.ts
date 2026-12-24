@@ -1,6 +1,8 @@
 // nvim's grid, as built from its redraw events. No I/O.
 type Highlight = Record<string, any>; // as in :help ui-event-hl_attr_define
 type Cell = { text: string; hl: number }; // the right half of a wide character is ""
+/** Rows from `top` up to `bottom` moved up by `n`, or down if it is negative. */
+export type Scroll = { top: number; bottom: number; n: number };
 export type Cursor = { row: number; col: number; shape: number; visible: boolean };
 
 const SHAPES: Record<string, number> = { block: 2, horizontal: 4, vertical: 6 }; // DECSCUSR
@@ -13,6 +15,8 @@ export class NvimScreen {
   rows: string[] = [];
   cursor: Cursor = { row: 0, col: 0, shape: 2, visible: true };
 
+  private scrolls: Scroll[] = []; // not yet taken
+  private scrolling: Scroll[] = []; // not yet flushed
   private grid: Cell[][] = [];
   private at = { row: 0, col: 0 };
   private busy = false;
@@ -34,6 +38,11 @@ export class NvimScreen {
       } else for (const args of calls) this.handlers[name]?.(...args);
     }
     return flushed;
+  }
+
+  /** The scrolls that lead to `rows`, once each: a hint for painting it with less output. */
+  takeScrolls() {
+    return this.scrolls.splice(0);
   }
 
   style(group: string) {
@@ -61,6 +70,8 @@ export class NvimScreen {
       }
     },
     grid_scroll: (_g, top, bottom, left, right, n) => {
+      // A terminal can only scroll whole rows. Splits are repainted.
+      if (left === 0 && right === this.grid[0]?.length) this.scrolling.push({ top, bottom, n });
       const from = this.grid.map((r) => [...r]);
       for (let y = top; y < bottom; y++) {
         if (y + n < top || y + n >= bottom) continue; // nvim redraws these itself
@@ -103,6 +114,7 @@ export class NvimScreen {
   };
 
   private flush() {
+    this.scrolls.push(...this.scrolling.splice(0));
     this.cursor = { ...this.at, shape: this.shape, visible: !this.busy };
     this.rows = this.grid.map((row) => {
       let out = "",

@@ -1,3 +1,5 @@
+import { appendFileSync } from "node:fs";
+
 // Two login flows for a provider that exists only to be logged in to.
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -15,6 +17,10 @@ export default (pi: any) => {
       const yes = await ctx.ui.confirm("Proceed?", "An extension asks.");
       ctx.ui.notify(`answered ${yes}`);
     },
+  });
+
+  pi.on("session_shutdown", (event: any, ctx: any) => {
+    appendFileSync(`${ctx.cwd}/shutdown.log`, `${event.reason}\n`);
   });
 
   // An account login: a browser callback that beats the manual code, or a question that is withdrawn.

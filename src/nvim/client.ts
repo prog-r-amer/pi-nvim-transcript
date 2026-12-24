@@ -14,7 +14,7 @@ export type NvimEvents = {
   redraw(...events: any[]): void; // :help ui-events
   ready(): void; // your config has loaded and the transcript is on screen
   focus_prompt(): void;
-  yank(text: string): void;
+  copy(sequence: string): void; // OSC 52, from nvim's clipboard
 };
 
 // input, paste, toEnd and resize are plain calls: they are on the input path, which runs no fibers.

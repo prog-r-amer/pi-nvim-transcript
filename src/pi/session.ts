@@ -4,11 +4,13 @@ import { existsSync } from "node:fs";
 import {
   type AgentSession,
   type AgentSessionEvent,
-  createAgentSession,
+  type CreateAgentSessionRuntimeFactory,
+  createAgentSessionFromServices,
+  createAgentSessionRuntime,
+  createAgentSessionServices,
   createCodemodeExtension,
   createMcpExtension,
   createToolSearchExtension,
-  DefaultResourceLoader,
   ExtensionSelectorComponent,
   FooterComponent,
   getAgentDir,
@@ -32,7 +34,9 @@ import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
 import { Stop } from "../errors.ts";
 import { log } from "../log.ts";
+import { autocomplete, isUnsupported, parseCommand } from "./commands.ts";
 import { login } from "./login.ts";
+import { chooseModel } from "./model.ts";
 import { Screen } from "../tui/screen.ts";
 import { theme } from "../tui/theme.ts";
 import { createUIContext } from "./extension-ui.ts";
@@ -79,6 +83,15 @@ const select = <T>(
       }),
   );
 
+// Pi's dialogs need its own key bindings, such as the one that saves the default model, and yours from
+// keybindings.json. Pi does not export the class, but its session picker makes one.
+const usePiKeybindings = () => {
+  const none = async () => [];
+  const nothing = () => {};
+  const selector = new SessionSelectorComponent(none, none, nothing, nothing, nothing, nothing);
+  setKeybindings((selector as any).keybindings);
+};
+
 // Pi's own session picker. Resolves to undefined when cancelled.
 const pickSession = (cwd: string) =>
   select<string>(cwd, (done, ui) => {
@@ -92,7 +105,7 @@ const pickSession = (cwd: string) =>
       () => ui.requestRender(),
       { showRenameHint: false },
     );
-    // It loads your pi keybindings but reads some through this global, and pi does not export the class.
+    // It reads some of its key bindings through the global.
     setKeybindings((selector as any).keybindings);
     return { view: selector, focus: selector.getSessionList() };
   });
@@ -146,6 +159,20 @@ const openSession = (flags: Flags, cwd: string) =>
     });
   });
 
+const summarized = (summary: string) => `**Earlier conversation, summarized:**\n\n${summary}`;
+
+// Shutting down must not hang on an extension.
+const within = (ms: number, done: Promise<void>) =>
+  new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    done
+      .catch((e) => log("shutdown:", e))
+      .finally(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+  });
+
 // Shows a resumed conversation the way it looked live.
 const replay = (session: AgentSession, screen: Screen["Service"]) => {
   const { transcript, editor } = screen;
@@ -168,8 +195,7 @@ const replay = (session: AgentSession, screen: Screen["Service"]) => {
       }
       if (m.stopReason === "error") transcript.block(`**Error:** ${m.errorMessage}`);
     } else if (m.role === "toolResult") transcript.showResult(m.toolCallId, m.content, m.isError);
-    else if (m.role === "compactionSummary")
-      transcript.block(`**Earlier conversation, summarized:**\n\n${m.summary}`);
+    else if (m.role === "compactionSummary") transcript.block(summarized(m.summary));
   }
 };
 
@@ -185,7 +211,7 @@ const breadcrumb = (event: AgentSessionEvent) => {
   } else log(event.type);
 };
 
-const follow = (event: AgentSessionEvent, screen: Screen["Service"]) => {
+const follow = (event: AgentSessionEvent, session: AgentSession, screen: Screen["Service"]) => {
   const { transcript } = screen;
   breadcrumb(event);
   switch (event.type) {
@@ -216,6 +242,17 @@ const follow = (event: AgentSessionEvent, screen: Screen["Service"]) => {
     case "tool_execution_end":
       transcript.showResult(event.toolCallId, event.result?.content, event.isError);
       break;
+    case "compaction_start":
+      screen.setRunning(true);
+      screen.notice("Compacting… Ctrl+C cancels");
+      break;
+    case "compaction_end":
+      // Automatic compaction can happen in the middle of a reply.
+      screen.setRunning(session.isStreaming);
+      screen.notice(event.aborted ? "Compaction cancelled" : "");
+      if (event.result) transcript.block(summarized(event.result.summary));
+      else if (event.errorMessage) transcript.block(`**Error:** ${event.errorMessage}`);
+      break;
   }
   screen.changed();
 };
@@ -245,33 +282,62 @@ const make = (flags: Flags) =>
         code: 1,
       });
     process.chdir(cwd);
-    const settingsManager = SettingsManager.create(cwd, getAgentDir(), {
-      projectTrusted: yield* resolveTrust(cwd),
-    });
-    const resourceLoader = new DefaultResourceLoader({
-      cwd,
-      agentDir: getAgentDir(),
-      settingsManager,
-      extensionFactories: [
-        createCodemodeExtension({ mode: "on" }),
-        createToolSearchExtension(),
-        createMcpExtension(),
-      ],
-    });
-    yield* Effect.promise(() => resourceLoader.reload());
-    settingsManager.applyOverrides({ defaultTools: ["+codemode", "+tool_search"] });
-    const { session, modelFallbackMessage } = yield* Effect.promise(() =>
-      createAgentSession({ resourceLoader, settingsManager, sessionManager }),
-    );
-    yield* Effect.addFinalizer(() => Effect.sync(() => session.dispose()));
-    if ((flags.resume || flags.continue) && modelFallbackMessage)
-      screen.notice(modelFallbackMessage);
+    const projectTrusted = yield* resolveTrust(cwd);
+    usePiKeybindings(); // after the pickers above, which put the global back
 
-    replay(session, screen);
-    // Before extensions start: some draw with the theme as they load.
-    initTheme(settingsManager.getTheme());
-    yield* Effect.promise(() =>
-      session.bindExtensions({
+    // Also used by /new, which replaces the session.
+    const createRuntime: CreateAgentSessionRuntimeFactory = async (options) => {
+      const services = await createAgentSessionServices({
+        cwd: options.cwd,
+        agentDir: options.agentDir,
+        settingsManager: SettingsManager.create(options.cwd, options.agentDir, {
+          projectTrusted: options.cwd === cwd && projectTrusted,
+        }),
+        resourceLoaderOptions: {
+          extensionFactories: [
+            createCodemodeExtension({ mode: "on" }),
+            createToolSearchExtension(),
+            createMcpExtension(),
+          ],
+        },
+      });
+      services.settingsManager.applyOverrides({ defaultTools: ["+codemode", "+tool_search"] });
+      const created = await createAgentSessionFromServices({
+        services,
+        sessionManager: options.sessionManager,
+        sessionStartEvent: options.sessionStartEvent,
+      });
+      return { ...created, services, diagnostics: services.diagnostics };
+    };
+    const runtime = yield* Effect.acquireRelease(
+      Effect.promise(() =>
+        createAgentSessionRuntime(createRuntime, { cwd, agentDir: getAgentDir(), sessionManager }),
+      ),
+      // Aborts the reply, lets extensions shut down and waits for credentials to be saved.
+      (r) => Effect.promise(() => within(5000, r.dispose())),
+    );
+    if ((flags.resume || flags.continue) && runtime.modelFallbackMessage)
+      screen.notice(runtime.modelFallbackMessage);
+
+    const branch = gitBranch();
+    const footer = new FooterComponent(runtime.session, {
+      getGitBranch: () => branch,
+      getAvailableProviderCount: () => 1,
+      getExtensionStatuses: () => new Map(),
+    } as any);
+
+    const unsupported = (what: string) => async () => {
+      screen.notice(`${what} is not supported here`);
+      return { cancelled: true };
+    };
+    // Connects a session to the screen: the first one, and each one that replaces it.
+    const bind = async (session: AgentSession) => {
+      footer.setSession(session);
+      footer.setAutoCompactEnabled(session.autoCompactionEnabled);
+      replay(session, screen);
+      // Before extensions start: some draw with the theme as they load.
+      initTheme(session.settingsManager.getTheme());
+      await session.bindExtensions({
         mode: "tui",
         uiContext: createUIContext({
           tui: screen.tui,
@@ -285,55 +351,83 @@ const make = (flags: Flags) =>
           setEditorText: screen.setEditorText,
           pasteToEditor: screen.pasteToEditor,
         }),
+        commandContextActions: {
+          waitForIdle: () => session.waitForIdle(),
+          newSession: (options) => runtime.newSession(options),
+          fork: unsupported("Forking"),
+          navigateTree: unsupported("Navigating the session tree"),
+          switchSession: unsupported("Switching sessions"),
+          reload: async () => void (await unsupported("Reloading")()),
+        },
         onError: (e) => screen.extensionError(e.extensionPath, e.error),
-      }),
-    );
-    const branch = gitBranch();
-    const footer = new FooterComponent(session, {
-      getGitBranch: () => branch,
-      getAvailableProviderCount: () => 1,
-      getExtensionStatuses: () => new Map(),
-    } as any);
-    footer.setAutoCompactEnabled(session.autoCompactionEnabled);
-    session.subscribe((event) => follow(event, screen));
-    log("start", process.argv.slice(2), "node", process.version, "session", session.sessionId);
+      });
+      session.subscribe((event) => follow(event, session, screen));
+      screen.editor.setAutocompleteProvider(autocomplete(session, cwd));
+      log("start", process.argv.slice(2), "node", process.version, "session", session.sessionId);
+    };
+    runtime.setRebindSession(async (session) => {
+      screen.reset();
+      await bind(session);
+      screen.notice("New session started");
+    });
+    yield* Effect.promise(() => bind(runtime.session));
 
     // Fibers started from callbacks; they end with the session.
     const fork = yield* FiberSet.makeRuntime<never>();
+    const start = <E>(effect: Effect.Effect<unknown, E>) =>
+      void fork(
+        effect.pipe(
+          Effect.orDie,
+          Effect.tapCause((cause) => Effect.sync(() => screen.crash(cause))),
+        ),
+      );
 
+    let replacing = false;
     const submit = async (text: string) => {
       if (!text) return;
+      const { session } = runtime;
+      // Pi queues what you send meanwhile. We leave it in the prompt.
+      if (replacing || session.isCompacting) {
+        screen.setEditorText(text);
+        screen.notice("Not sent: wait until this is done");
+        return;
+      }
       screen.notice("");
       screen.editor.addToHistory(text);
-      // Pi's built-in commands live in its interactive mode, so they are handled here.
-      const [command, ...args] = text.split(" ");
-      if (command === "/login") {
-        const context = {
-          session,
-          settings: settingsManager,
-          tui: screen.tui,
-          show: screen.show,
-          notify: screen.notice,
-        };
-        fork(
-          login(context, args.join(" ") || undefined).pipe(
-            Effect.tapCause((cause) => Effect.sync(() => screen.crash(cause))),
-          ),
-        );
+      const { name, args } = parseCommand(text);
+      const context = {
+        session,
+        settings: session.settingsManager,
+        tui: screen.tui,
+        show: screen.show,
+        notify: screen.notice,
+      };
+      if (name === "login") return start(login(context, args || undefined));
+      if (name === "model") return start(Effect.promise(() => chooseModel(context, args)));
+      if (name === "new") {
+        replacing = true;
+        return start(Effect.promise(() => runtime.newSession().finally(() => (replacing = false))));
+      }
+      if (name && isUnsupported(session, name)) {
+        screen.notice(`/${name} is not supported here`);
         return;
       }
       screen.showNvim();
+      // Failures are reported by the compaction_end event.
+      if (name === "compact") return void session.compact(args || undefined).catch(() => {});
       await session
         .prompt(text, { streamingBehavior: "steer" })
         .catch((e) => screen.transcript.block(`**Error:** ${e.message}`));
     };
 
     return PiSession.of({
-      thinkingLevel: () => session.thinkingLevel,
+      thinkingLevel: () => runtime.session.thinkingLevel,
       footer: (cols) => footer.render(cols),
       submit,
       async interrupt() {
+        const { session } = runtime;
         const { steering, followUp } = session.clearQueue(); // otherwise pi carries on with these
+        session.abortCompaction();
         await session.abort();
         return [...steering, ...followUp];
       },

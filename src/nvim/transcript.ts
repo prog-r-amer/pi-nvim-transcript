@@ -39,6 +39,14 @@ export class Transcript {
     this.changed = changed;
   }
 
+  /** Empties it, for a new session. */
+  reset() {
+    this.lines.splice(0, Infinity, "");
+    this.starts.length = this.roles.length = this.tools.length = 0;
+    this.touch(0);
+    this.changed();
+  }
+
   take(): Update | undefined {
     if (this.dirty === Infinity) return;
     const from = this.dirty;

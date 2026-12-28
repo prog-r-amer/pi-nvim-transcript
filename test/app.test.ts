@@ -296,6 +296,29 @@ test("/model saves a default with Ctrl+S", async (t) => {
   assert.match(settings(), /"defaultModel": *"fake-2"/);
 });
 
+test("Shift+Tab and /thinking change the thinking level", async (t) => {
+  const box = await sandbox(t);
+  const file = join(box.agentDir, "models.json");
+  const models = JSON.parse(readFileSync(file, "utf8"));
+  models.providers.fake.models[0].reasoning = true;
+  writeFileSync(file, JSON.stringify(models));
+  const { app } = await ready(t, box);
+  await app.send("\x1b[Z");
+  await app.waitFor(/Thinking level: high/);
+  await app.submit("/thinking LOW");
+  await app.send("\r"); // the first one took the completion
+  await app.waitFor(/Thinking level: low/);
+  await app.submit("/thinking huge");
+  await app.waitFor(/Unknown thinking level "huge"/);
+  await app.submit("/thinking");
+  await app.waitFor(/to set as default/);
+  await app.send("\x1b[B");
+  await app.send("\x13");
+  await app.waitFor(/Default thinking level: medium/);
+  const settings = readFileSync(join(box.agentDir, "settings.json"), "utf8");
+  assert.match(settings, /"defaultThinkingLevel": *"medium"/);
+});
+
 // Runs the app with a config of ours. The nvim on PATH may be a wrapper that brings its own,
 // so this starts the real one.
 const startWithConfig = async (t: TestContext, config: string) => {

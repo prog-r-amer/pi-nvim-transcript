@@ -37,6 +37,7 @@ import { log } from "../log.ts";
 import { autocomplete, isUnsupported, parseCommand } from "./commands.ts";
 import { login } from "./login.ts";
 import { chooseModel } from "./model.ts";
+import { chooseThinkingLevel } from "./thinking.ts";
 import { Screen } from "../tui/screen.ts";
 import { theme } from "../tui/theme.ts";
 import { createUIContext } from "./extension-ui.ts";
@@ -47,6 +48,8 @@ export class PiSession extends Context.Service<
   PiSession,
   {
     thinkingLevel(): AgentSession["thinkingLevel"];
+    /** Moves to the model's next level. Resolves to undefined if it cannot think. */
+    cycleThinkingLevel(): AgentSession["thinkingLevel"] | undefined;
     footer(cols: number): string[];
     submit(text: string): Promise<void>;
     /** Stops the reply. Resolves to the messages that were still queued. */
@@ -397,6 +400,7 @@ const make = (flags: Flags) =>
       };
       if (name === "login") return start(login(context, args || undefined));
       if (name === "model") return start(Effect.promise(() => chooseModel(context, args)));
+      if (name === "thinking") return chooseThinkingLevel(context, args);
       if (name === "new") {
         replacing = true;
         return start(Effect.promise(() => runtime.newSession().finally(() => (replacing = false))));
@@ -415,6 +419,7 @@ const make = (flags: Flags) =>
 
     return PiSession.of({
       thinkingLevel: () => runtime.session.thinkingLevel,
+      cycleThinkingLevel: () => runtime.session.cycleThinkingLevel(),
       footer: (cols) => footer.render(cols),
       submit,
       async interrupt() {

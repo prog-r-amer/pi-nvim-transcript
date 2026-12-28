@@ -4,7 +4,7 @@
 // keys and adds no latency. Only streamed text goes through the two loops, one frame per 16 ms.
 import { inspect } from "node:util";
 import { getSelectListTheme } from "@earendil-works/pi-coding-agent";
-import { Editor, parseKey, type TUI } from "@earendil-works/pi-tui";
+import { Editor, getKeybindings, parseKey, type TUI } from "@earendil-works/pi-tui";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -142,6 +142,12 @@ const make = Effect.gen(function* () {
     if (state.focus === "nvim") return nvim?.input(toNvim(data, name));
     // While completing, Escape only closes the list.
     if (name === KEYS.leavePrompt && !editor.isShowingAutocomplete()) return focus("nvim");
+    // Pi's key, or yours from keybindings.json.
+    if (getKeybindings().matches(data, "app.thinking.cycle")) {
+      const level = session?.cycleThinkingLevel();
+      state.notice = level ? `Thinking level: ${level}` : "Current model does not support thinking";
+      return draw();
+    }
     editor.handleInput(data);
     draw();
   };

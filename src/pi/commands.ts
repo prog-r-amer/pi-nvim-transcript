@@ -13,7 +13,7 @@ import { listProviders } from "./login.ts";
 // Pi's other built-ins. Sent on, they would reach the model as text.
 const UNSUPPORTED = new Set(
   (
-    "settings tree thinking scoped-models export import share bug copy name session changelog " +
+    "settings tree scoped-models export import share bug copy name session changelog " +
     "hotkeys fork clone trust logout resume reload quit"
   ).split(" "),
 );
@@ -56,6 +56,18 @@ const builtins = (session: AgentSession): SlashCommand[] => [
         prefix,
         (m) => `${m.id} ${m.provider} ${m.provider}/${m.id} ${m.name}`,
         (m) => ({ value: `${m.provider}/${m.id}`, label: m.id, description: m.provider }),
+      ),
+  },
+  {
+    name: "thinking",
+    description: "Set thinking level",
+    argumentHint: "<level>",
+    getArgumentCompletions: (prefix) =>
+      complete(
+        session.getAvailableThinkingLevels(),
+        prefix,
+        (level) => level,
+        (level) => ({ value: level, label: level }),
       ),
   },
   {
